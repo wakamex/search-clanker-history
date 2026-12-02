@@ -16,6 +16,7 @@ import argparse
 import concurrent.futures
 import functools
 import glob
+import heapq
 import hashlib
 import itertools
 import json
@@ -859,12 +860,62 @@ def claude_hits(pattern, project_filter, since, newest_first=False, extra=frozen
 
 
 def codex_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
-    yield from _jsonl_hits(
+    plain = _jsonl_hits(
         "codex", _codex_roots(), pattern, since, classify_codex_line, _codex_session_info,
         project_filter, _keep_codex, newest_first, extra,
         line_prefix=lambda extra: _CODEX_MESSAGE_OR_REASONING_PREFIX if "thinking" in extra else _CODEX_MESSAGE_PREFIX,
         session=session,
     )
+    # Codex compresses cold rollouts to .jsonl.zst with the same records, and writes a plain .jsonl
+    # again when a session resumes, so a compressed file with a plain twin is skipped.
+    compressed = [
+        path for root in _codex_roots() for path in root.rglob("rollout-*.jsonl.zst")
+        if not path.with_suffix("").exists()
+    ]
+    packed = _session_file_hits(
+        "codex", compressed, pattern, project_filter, since, newest_first, session,
+        _codex_zst_project, _codex_zst_load, zipped=True, session_of=lambda p: p.name.removesuffix(".jsonl.zst")[-36:],
+    )
+    yield from heapq.merge(plain, packed, key=lambda h: h.dt or _EPOCH, reverse=newest_first)
+
+
+_codex_zst_cwd = {}
+
+
+def _codex_zst_project(path):
+    """The session's working directory, from the first record, decompressing only as far as needed."""
+    if path not in _codex_zst_cwd:
+        cwd = ""
+        try:
+            if shutil.which("zstd"):
+                with subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdout=subprocess.PIPE) as proc:
+                    first = proc.stdout.readline()
+                    proc.kill()
+            else:
+                first = _zstd_decompress(path).split(b"\n", 1)[0]
+            cwd = (json.loads(first).get("payload") or {}).get("cwd") or ""
+        except (OSError, ValueError, AttributeError):
+            pass
+        _codex_zst_cwd[path] = cwd.replace("/", "-")
+    return _codex_zst_cwd[path]
+
+
+def _codex_zst_load(path):
+    entries, sid = [], path.name.removesuffix(".jsonl.zst")[-36:]
+    for line in _zstd_decompress(path).decode("utf-8", "replace").splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") == "session_meta":
+            _codex_zst_cwd[path] = ((obj.get("payload") or {}).get("cwd") or "").replace("/", "-")
+            continue
+        info = classify_codex_line(obj)
+        if info:
+            entries.append((_parse_iso_ts(obj.get("timestamp") or ""), *info))
+    return sid, entries
 
 
 # --- Chat log files ----------------------------------------------------------
@@ -1201,7 +1252,7 @@ def _files_mentioning(pattern, paths, zipped=False):
     `zipped` files are compressed; rg searches them decompressed, and without rg every one is kept.
     """
     rg = _find_rg()
-    if rg and paths:
+    if rg and paths and (not zipped or shutil.which("zstd")):  # rg -z decompresses with the zstd command
         try:
             re.compile(pattern)
             flags = ["-z"] if zipped else []
@@ -1357,7 +1408,7 @@ def _zstd_decompress(path):
         from compression import zstd  # Python 3.14
     except ImportError:
         if not shutil.which("zstd"):
-            raise OSError("reading DeepSeek Harness sessions needs Python 3.14 or the zstd command")
+            raise OSError("reading Zstandard-compressed sessions needs Python 3.14 or the zstd command")
         return subprocess.run(["zstd", "-dc", "--", str(path)], capture_output=True, check=True).stdout
     return zstd.decompress(path.read_bytes())
 

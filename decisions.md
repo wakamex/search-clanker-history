@@ -11,7 +11,7 @@ The tool now searches Claude Code, Codex, OpenCode, Hermes, the Antigravity CLI,
 | Harness | Decision | Reason |
 | --- | --- | --- |
 | Claude Code | Kept as is | Existing behavior, same output apart from the agent name in the header |
-| Codex | Added | JSONL rollout files under `sessions/` and `archived_sessions/`; 300+ sessions on this host exercise the parser |
+| Codex | Added | JSONL rollout files under `sessions/` and `archived_sessions/`. Codex compresses a rollout untouched for 7 days into `rollout-*.jsonl.zst` with the same records and writes a plain `.jsonl` again when the session resumes, so compressed rollouts are searched too, decompressed with the `zstd` command or Python 3.14, and one with a plain twin is skipped. On this host 1,424 of 1,455 rollouts are compressed |
 | OpenCode | Added | SQLite `opencode.db` with `session`, `message`, and `part` tables; text and tool parts are searched |
 | Hermes | Added | SQLite `state.db` with `sessions` and `messages` tables |
 | Grok Build | Added | `${GROK_HOME:-~/.grok}/sessions/<URL-encoded working directory>/<id>/chat_history.jsonl`. Lines carry no time, so each message takes the session's `created_at` from `summary.json`. User lines with a `synthetic_reason` are injected reminders and are skipped |

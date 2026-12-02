@@ -111,6 +111,41 @@ class CliTests(unittest.TestCase):
         self.assertIn("[shell:", tools.stdout)
         self.assertIn("No matches found.", by_project.stdout)
 
+    def test_compressed_codex_rollouts_are_searched(self):
+        if not shutil.which("zstd"):
+            self.skipTest("needs the zstd command")
+        sid = "019ff954-f14e-76f0-b720-b0c377548adb"
+
+        def rollout(day, name_sid, text):
+            return [
+                {"timestamp": f"2026-08-{day}T00:15:21Z", "type": "session_meta", "payload": {"id": name_sid, "cwd": "/code/demo"}},
+                {"timestamp": f"2026-08-{day}T00:16:00Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}},
+            ]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            day = Path(temporary) / ".codex" / "sessions" / "2026" / "08" / "13"
+            day.mkdir(parents=True)
+            raw = "".join(json.dumps(x) + "\n" for x in rollout("13", sid, "does a benchmark of glorbish exist"))
+            packed = subprocess.run(["zstd", "-c"], input=raw.encode(), capture_output=True, check=True).stdout
+            (day / f"rollout-2026-08-13T00-15-21-{sid}.jsonl.zst").write_bytes(packed)
+            # A resumed session gets a plain .jsonl again; its old compressed copy is not read twice.
+            twin = "019ff954-0000-0000-0000-000000000000"
+            (day / f"rollout-2026-08-13T01-00-00-{twin}.jsonl").write_text(
+                "".join(json.dumps(x) + "\n" for x in rollout("13", twin, "glorbish resumed")))
+            (day / f"rollout-2026-08-13T01-00-00-{twin}.jsonl.zst").write_bytes(
+                subprocess.run(["zstd", "-c"], input=b"{}\n", capture_output=True, check=True).stdout)
+
+            found = self.run_cli("search-clanker-history", "glorbish", "--agent", "codex", "-p", "demo", home=temporary)
+            one = self.run_cli("search-clanker-history", ".", "--agent", "codex", "-s", "019ff954-f14e", "-t", "user", home=temporary)
+
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("── 2026-08-13 00:16 | codex | -code-demo | session:019ff954 ──", found.stdout)
+        self.assertIn("[user] does a benchmark of glorbish exist", found.stdout)
+        self.assertIn("[user] glorbish resumed", found.stdout)
+        self.assertIn("2 match(es)", found.stdout)
+        self.assertIn("1 match(es)", one.stdout)
+
     def test_opencode_database_is_searched(self):
         with tempfile.TemporaryDirectory() as temporary:
             db_dir = Path(temporary) / ".local" / "share" / "opencode"

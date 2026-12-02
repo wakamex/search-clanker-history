@@ -118,7 +118,7 @@ sch "error" --since 2026-04-01 --until 2026-04-10
 | Agent | History location | Override | Project shown |
 |-------|------------------|----------|---------------|
 | Claude Code | `~/.claude/projects/**/*.jsonl` | `CLAUDE_CONFIG_DIR` | Claude's project directory name |
-| Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` rollout files | `CODEX_HOME` | Session working directory, with `/` replaced by `-` |
+| Codex | `~/.codex/sessions` and `~/.codex/archived_sessions` rollout files, including the `.jsonl.zst` files Codex compresses rollouts into after 7 days | `CODEX_HOME` | Session working directory, with `/` replaced by `-` |
 | OpenCode | `~/.local/share/opencode/opencode.db` (SQLite) | `XDG_DATA_HOME` | Session directory, with `/` replaced by `-` |
 | Hermes | `~/.hermes/state.db` (SQLite) | `HERMES_HOME` | Session working directory, or its source such as `cli` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`, one transcript per conversation | none | Workspace from `conversation_summaries.db`, with `/` replaced by `-` |
