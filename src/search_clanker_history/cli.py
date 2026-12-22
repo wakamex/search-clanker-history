@@ -945,16 +945,16 @@ def _scan_hits(files, pattern, read, newest_first, keep=None, line_prefix=None):
             yield from hits
 
 
-def _newest_first(batches):
+def _newest_first(batches, key=lambda hit: (_hit_time(hit).timestamp(),)):
     """The hits of files read newest first, ordered by message time, newest first.
 
     batches gives (hits, mtime of the newest file not yet read, or None). A recently modified file can hold old
-    messages, so a hit waits until every unread file was last modified before it.
+    messages, so a hit waits until every unread file was last modified before it. key(hit) starts with its time.
     """
     waiting = []
     for hits, unread in batches:
-        waiting = sorted([*waiting, *hits], key=_hit_time)
-        while waiting and (unread is None or _hit_time(waiting[-1]).timestamp() >= unread):
+        waiting = sorted([*waiting, *hits], key=key)
+        while waiting and (unread is None or key(waiting[-1])[0] >= unread):
             yield waiting.pop()
 
 
@@ -1982,8 +1982,9 @@ def _index_sources(agent):
 # A file that grew is read on from where the last read stopped if it is the same file, with the same bytes before that
 # point. One that was replaced, as editors do, or changed without growing is read whole, so removed text leaves the index.
 _INDEX_TAIL = 1024
-# Scans are sized in bytes of history. The messages are a small part of those, so a scan of their text takes in fewer.
-_INDEX_RATIO = 10
+# A search for the newest messages looks at this many sessions, and only if they are too few at all the others.
+_INDEX_NEWEST = 300
+_INDEX_LINE = re.compile(rb"^(?:\./)?(\d+)\.txt:(\d+):", re.MULTILINE)
 
 
 def _tail_hash(f, end):
@@ -2113,7 +2114,7 @@ class _Index:
             self._refresh(sources)
             self.sessions = {  # as this search left them, before another one can change them
                 agent: self._query(
-                    "SELECT mtime, id, size, project, session FROM sessions WHERE agent = ? AND root = ? AND size > 0 ORDER BY mtime, key",
+                    "SELECT mtime, id, project, session FROM sessions WHERE agent = ? AND root = ? AND size > 0 ORDER BY mtime, key",
                     agent, _index_root(agent),
                 )
                 for agent in sources
@@ -2193,27 +2194,74 @@ class _Index:
         for name in present.keys() - {f"{id}.txt" for id, size in sizes.items() if size}:  # or left by an interrupted run
             os.unlink(self._text / name)
 
-    def hits(self, agent, pattern, project_filter, since, newest_first=False, session=None):
-        """The same hits as the agent's own function gives without tool messages."""
-        since_ts, files, sessions = since.timestamp() if since else float("-inf"), [], {}
-        for mtime, id, size, project, sid in self.sessions[agent]:
-            if mtime >= since_ts and (not project_filter or project_filter(project)) and _in_session(sid, session):
-                files.append((mtime, self._path(id), size * _INDEX_RATIO))
-                sessions[self._path(id)] = id, project, sid
-        regex = _message_regex(pattern)
+    def hits(self, agents, pattern, project_filter, since, newest_first=False, session=None):
+        """The same hits as the agents' own functions give without tool messages: agent by agent, or the newest first."""
+        since_ts, regex, in_text = since.timestamp() if since else float("-inf"), _message_regex(pattern), _rewrite_pattern(pattern, _index_form)
+        sessions = [
+            (mtime, id, agent, project, sid) for agent in agents for mtime, id, project, sid in self.sessions[agent]
+            if mtime >= since_ts and (not project_filter or project_filter(project)) and _in_session(sid, session)
+        ]
 
-        def read(path, offset, line):
-            text = _message_text(line)
-            if not regex.search(text):
-                return
-            id, project, sid = sessions[path]
-            # No record means that another process has just rewritten the file.
-            for when, kind, role in self._query("SELECT time, kind, role FROM messages WHERE session = ? AND start = ?", id, offset):
-                yield Hit(agent, project, sid, _from_epoch(when), kind, role, text, lambda b, a, x: self._context(id, offset, b, a, x))
+        def read(f, id, agent, project, sid, start, when, kind, role):
+            f.seek(start)
+            text = _message_text(f.readline())
+            if regex.search(text):
+                yield Hit(agent, project, sid, _from_epoch(when), kind, role, text, lambda b, a, x: self._context(id, start, b, a, x))
 
-        found = _scan_hits(files, _rewrite_pattern(pattern, _index_form), read, newest_first)
-        in_database = _INDEX_READERS[agent][0] == "rows"
-        yield from sorted(found, key=_hit_time) if in_database and not newest_first else found  # as _db_hits orders them
+        def newest():
+            """Batches for _newest_first, from more and more sessions: what the database has on each matching message."""
+            by_time = sorted(sessions, key=lambda s: s[0])[::-1]
+            newer, older = by_time[:_INDEX_NEWEST], by_time[_INDEX_NEWEST:]
+            for part, later in (newer, older), (older, []):
+                found, n = self._matching(in_text, part), 1
+                while found:
+                    batch, found, n = found[:n], found[n:], n * 2
+                    yield ((*s, *m) for _, *s, starts in batch for m in self._messages(s[0], starts)), (found or later or [(None,)])[0][0]
+            yield (), None
+
+        if newest_first:
+            order = {agent: i for i, agent in enumerate(agents)}
+            for id, *message in _newest_first(newest(), lambda m: (m[5] or 0, order[m[1]])):
+                with contextlib.suppress(OSError), open(self._path(id), "rb") as f:  # or its session was deleted just now
+                    yield from read(f, id, *message)
+            return
+        for agent, found in itertools.groupby(self._matching(in_text, sessions), key=lambda s: s[2]):
+            def in_order(found=found):
+                for _, id, *session, starts in found:
+                    with contextlib.suppress(OSError), open(self._path(id), "rb") as f:
+                        for message in self._messages(id, starts):
+                            yield from read(f, id, *session, *message)
+
+            yield from sorted(in_order(), key=_hit_time) if _INDEX_READERS[agent][0] == "rows" else in_order()  # as _db_hits orders them
+
+    def _messages(self, id, starts):
+        """(start, time, type, role) of a session's messages at these places; none for a file another process has just rewritten."""
+        if len(starts) < 50:
+            return [m for start in starts for m in self._query("SELECT start, time, kind, role FROM messages WHERE session = ? AND start = ?", id, start)]
+        starts = set(starts)
+        return [m for m in self._query("SELECT start, time, kind, role FROM messages WHERE session = ? ORDER BY start", id) if m[0] in starts]
+
+    def _matching(self, pattern, sessions):
+        """Those of the sessions with a matching line, each with the list of where such lines start added to it.
+
+        One ripgrep run searches them all, since starting it takes longer than reading a part of the text. It leaves
+        out the lines themselves: a common word is in thousands, of which a search for the newest reads a few.
+        """
+        starts = {}
+        if not sessions:
+            return []
+        names = [f"{s[1]}.txt" for s in sessions] if len(sessions) <= _INDEX_NEWEST else ["."]
+        searched = _find_rg() and subprocess.run(
+            [*_rg_command(), "--no-ignore", "--no-heading", "-H", "-b", "-M", "1", "-e", pattern, "--", *names],
+            cwd=self._text, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        if searched and (searched.returncode != 2 or _rg_accepts(pattern)):  # it also returns 2 for a file that is gone
+            for id, start in _INDEX_LINE.findall(searched.stdout):
+                starts.setdefault(int(id), []).append(int(start))
+        else:
+            for path, start, _ in _scan_python(pattern, [self._path(s[1]) for s in sessions]):
+                starts.setdefault(int(Path(path).stem), []).append(start)
+        return [(*s, starts[s[1]]) for s in sessions if s[1] in starts]
 
     def _context(self, id, offset, before, after, extra):
         """The (type, role, text) of the messages the search would show around the one at `offset`."""
@@ -2615,23 +2663,28 @@ def _main():
     def accepted(hit):
         return _visible(hit.kind, extra) and (not args.type or hit.role == args.type) and in_window(hit)
 
-    def search(name, pattern, newest_first):
+    # What is searched at once: all agents in the index together, and any other by itself.
+    indexed = [name for name in names if index and name in index.sessions]
+    groups = [indexed] * bool(indexed) + [[name] for name in names if name not in indexed]
+
+    def search(group, pattern, newest_first):
+        if group is indexed:
+            return index.hits(group, pattern, projects, args.since, newest_first, args.session)
+        [name] = group
         if name in sources:
             return sources[name](pattern, newest_first)
-        if index and name in index.sessions:
-            return index.hits(name, pattern, projects, args.since, newest_first, args.session)
         return SOURCES[name][0](
             pattern, projects, args.since, newest_first=newest_first, extra=extra, session=args.session,
         )
 
-    def stream(name, newest_first):
-        return (h for h in search(name, args.pattern, newest_first) if accepted(h))
+    def stream(group, newest_first):
+        return (h for h in search(group, args.pattern, newest_first) if accepted(h))
 
     if args.after:
         # The starting message obeys every filter except -t, so a reply can follow a user message.
         starts = []
-        for name in names:
-            found = search(name, args.after, True)
+        for group in groups:
+            found = search(group, args.after, True)
             starts.append(next((h for h in found if _visible(h.kind, extra) and in_window(h) and h.dt), None))
             found.close()  # stop its scan now instead of when the generator is collected
         start = max((h for h in starts if h), key=lambda h: h.dt, default=None)
@@ -2642,20 +2695,20 @@ def _main():
 
     # Agents are searched at once, each in a thread, while the first prints. The scanner used for what rg
     # cannot search forks worker processes, which is unsafe while other threads run, so it keeps them in turn.
-    in_threads = len(names) > 1 and _rg_accepts(_json_pattern(args.pattern))
-    pool = concurrent.futures.ThreadPoolExecutor(len(names)) if in_threads else None
+    in_threads = len(groups) > 1 and _rg_accepts(_json_pattern(args.pattern))
+    pool = concurrent.futures.ThreadPoolExecutor(len(groups)) if in_threads else None
     if args.limit:
-        def newest(name):
-            return list(itertools.islice(stream(name, True), args.limit))[::-1]  # oldest first, as printed
+        def newest(group):
+            return list(itertools.islice(stream(group, True), args.limit))[::-1]  # oldest first, as printed
 
-        found = list(pool.map(newest, names)) if pool else [newest(name) for name in names]
+        found = list(pool.map(newest, groups)) if pool else [newest(group) for group in groups]
         recent = sorted((h for hits in found for h in hits), key=lambda h: h.dt or _EPOCH)
         hits = recent[-args.limit:]
     elif pool:
-        later = [pool.submit(lambda name=name: list(stream(name, False))) for name in names[1:]]
-        hits = itertools.chain(stream(names[0], False), itertools.chain.from_iterable(f.result() for f in later))
+        later = [pool.submit(lambda group=group: list(stream(group, False))) for group in groups[1:]]
+        hits = itertools.chain(stream(groups[0], False), itertools.chain.from_iterable(f.result() for f in later))
     else:
-        hits = itertools.chain.from_iterable(stream(name, False) for name in names)
+        hits = itertools.chain.from_iterable(stream(group, False) for group in groups)
 
     printed_count = 0
     regex = _compile_ci(args.pattern)
