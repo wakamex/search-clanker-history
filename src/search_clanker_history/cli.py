@@ -904,11 +904,12 @@ def _keep_codex(line, extra):
     return _has_any(line, _MESSAGE) or ("thinking" in extra and _has_any(line, _REASONING))
 
 
-# Bytes of history per scan, counting a compressed file as what it unpacks to. A plain search starts small so its
-# first results print soon, then doubles, since each scan costs a start-up; the largest bounds the memory that
-# matching lines take. A search for the newest matches starts smaller still, to stop early.
-_BATCH_FIRST, _BATCH_LARGEST = 512 << 20, 2 << 30
-_BATCH_NEWEST_FIRST = 64 << 20
+# Bytes of history per scan, counting a compressed file as what it unpacks to. The first is small, so that a plain
+# search prints its first results soon and one for the newest matches can stop early. Each scan has to wait for its
+# largest file, so the next takes in twice as much, unless the lines that matched, which are held in memory,
+# already came to _BATCH_MATCHES.
+_BATCH_FIRST, _BATCH_NEWEST_FIRST = 512 << 20, 64 << 20
+_BATCH_MATCHES = 32 << 20
 _BATCH_FILES = 4096  # paths passed to one rg run
 _ZST_RATIO = 4
 
@@ -929,8 +930,9 @@ def _scan_hits(files, pattern, read, newest_first, keep=None, line_prefix=None):
                 rank[path] = len(rank)
                 taken += size * (_ZST_RATIO if path.endswith(".zst") else 1)
                 i += 1
-            limit = min(limit * 2, _BATCH_LARGEST)
             lines = sorted((rank[path], offset, path, line) for path, offset, line in _scan(pattern, list(rank), keep, line_prefix))
+            if sum(len(line) for *_, line in lines) < _BATCH_MATCHES:
+                limit *= 2
             yield (hit for _, offset, path, line in lines for hit in read(path, offset, line)), files[i][0] if i < len(files) else None
 
     if newest_first:
