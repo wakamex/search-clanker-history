@@ -14,9 +14,9 @@ import test_cli  # noqa: E402
 
 
 class SameResultsTests(test_cli.CliTests):
-    def run_cli(self, *args, home=None, **kwargs):
+    def run_cli(self, *args, home=None, env=None, **kwargs):
         if home is None:
-            return super().run_cli(*args, home=home, **kwargs)
+            return super().run_cli(*args, home=home, env=env, **kwargs)
         with tempfile.TemporaryDirectory() as folder:
             settings, commands = Path(folder) / "search-history", Path(folder) / "bin"
             settings.mkdir()
@@ -26,11 +26,11 @@ class SameResultsTests(test_cli.CliTests):
                 (commands / "zstd").symlink_to(shutil.which("zstd"))
             beside_python = str(Path(sys.executable).with_name(args[0]))
             index_on = {"XDG_CONFIG_HOME": folder, "XDG_CACHE_HOME": folder}
-            run = super().run_cli
+            env, run = env or {}, super().run_cli
             with concurrent.futures.ThreadPoolExecutor() as pool:
-                plain = pool.submit(run, *args, home=home, **kwargs)
-                indexed = pool.submit(run, *args, home=home, env=index_on, **kwargs)
-                without_rg = pool.submit(run, beside_python, *args[1:], home=home, env={"PATH": str(commands)}, **kwargs)
+                plain = pool.submit(run, *args, home=home, env=env, **kwargs)
+                indexed = pool.submit(run, *args, home=home, env={**env, **index_on}, **kwargs)
+                without_rg = pool.submit(run, beside_python, *args[1:], home=home, env={**env, "PATH": str(commands)}, **kwargs)
             plain, indexed, without_rg = plain.result(), indexed.result(), without_rg.result()
             self.assertNotIn("index cannot be used", indexed.stderr)
             if indexed.returncode == 0 and not {"--tools", "--file"} & set(args):

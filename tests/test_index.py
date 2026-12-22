@@ -170,6 +170,27 @@ class IndexTests(unittest.TestCase):
         subprocess.run(["zstd", "-q", "--rm", str(rollout)], check=True)
         self.assertEqual(self.found("needle", "-p", "demo"), ["needle"])
         self.assertEqual(len(self.texts()), 1)
+        nothing = self.home / "nothing"  # no zstd here, so the rollout cannot be read again, but the index has its text
+        self.assertEqual(self.found("needle", PATH=str(nothing), warning=""), ["needle"])
+        self.assertEqual(self.found("needle"), ["needle"])
+
+    def test_an_edited_database_row_is_read_again(self):
+        self.turn_on()
+        (self.home / ".hermes").mkdir()
+        with sqlite3.connect(self.home / ".hermes" / "state.db") as conn:
+            conn.executescript(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT, transcript_revision INTEGER DEFAULT 0);"
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT,"
+                " tool_name TEXT, timestamp REAL);"
+                "INSERT INTO sessions (id, source) VALUES ('s', 'cli');"
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s', 'user', 'password needle', 1767312000);"
+            )
+        self.assertEqual(self.found("password"), ["password needle"])
+        with conn:  # Hermes counts such an edit; the number of rows and the highest id stay the same
+            conn.execute("UPDATE messages SET content = 'password masked'")
+            conn.execute("UPDATE sessions SET transcript_revision = 1")
+        conn.close()
+        self.assertEqual(self.found("password"), ["password masked"])
 
     def test_histories_in_different_homes_are_kept_apart(self):
         self.turn_on()
@@ -211,6 +232,30 @@ class IndexTests(unittest.TestCase):
             self.session("a", "needle two", mode="a")
             self.assertEqual(self.found("needle", warning=warning), ["needle", "needle two"])
 
+    def test_a_record_the_index_cannot_store_does_not_stop_searches(self):
+        self.turn_on()
+        self.session("a", "needle")
+        devin = self.home / ".local" / "share" / "devin" / "cli"
+        devin.mkdir(parents=True)
+        with sqlite3.connect(devin / "sessions.db") as conn:
+            conn.executescript(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT, last_activity_at INTEGER);"
+                "CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY, session_id TEXT, node_id INTEGER, chat_message TEXT, created_at INTEGER);"
+            )
+            conn.execute("INSERT INTO message_nodes (session_id, chat_message, created_at) VALUES ('s', ?, 1767312000)",
+                         [json.dumps({"role": "assistant", "content": ["not text"]})])
+        conn.close()
+        self.assertEqual(self.found("needle", warning="searching the history itself, because the index cannot be used"), ["needle"])
+
+    def test_an_index_that_cannot_be_deleted_is_turned_off(self):
+        self.turn_on()
+        self.session("a", "needle")
+        self.found("needle")
+        (self.folder / "index.db").unlink()
+        (self.folder / "index.db").mkdir()
+        self.assertEqual(self.sch("--index", "off").returncode, 1)
+        self.assertIs(json.loads(self.config.read_text())["index"], False)
+
     def test_an_older_index_format_is_rebuilt(self):
         self.turn_on()
         self.session("a", "needle")
@@ -249,6 +294,7 @@ class IndexTests(unittest.TestCase):
         without = {"PATH": str(self.home), "warning": ""}  # there is a tip to install a faster scanner
         self.assertEqual(self.found("needle.and", **without), ["a needle\nand thread"])
         self.assertEqual(self.found("^and|needle$", **without), [])
+        self.assertEqual(self.found("thread[^x]*", **without), ["a needle\nand thread"])
 
     def test_text_that_would_upset_the_scanner_is_searched(self):
         self.turn_on()

@@ -287,11 +287,11 @@ class CliTests(unittest.TestCase):
             hermes.mkdir()
             conn = sqlite3.connect(hermes / "state.db")
             conn.executescript(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT);"
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT, transcript_revision INTEGER DEFAULT 0);"
                 "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,"
                 " content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL, reasoning TEXT);"
             )
-            conn.execute("INSERT INTO sessions VALUES ('20260102_abc', 'cli', '/code/demo')")
+            conn.execute("INSERT INTO sessions VALUES ('20260102_abc', 'cli', '/code/demo', 0)")
             conn.execute("INSERT INTO messages (session_id, role, content, timestamp, reasoning) VALUES"
                          " ('20260102_abc', 'assistant', 'done', 1767312005.0, 'the wibble is hermes''s')")
             conn.commit()
@@ -406,11 +406,11 @@ class CliTests(unittest.TestCase):
             db_dir.mkdir(parents=True)
             conn = sqlite3.connect(db_dir / "sessions.db")
             conn.executescript(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL);"
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL, last_activity_at INTEGER);"
                 "CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,"
                 " node_id INTEGER NOT NULL, parent_node_id INTEGER, chat_message TEXT NOT NULL, created_at INTEGER NOT NULL);"
             )
-            conn.execute("INSERT INTO sessions VALUES ('tested-plantain', '/code/demo')")
+            conn.execute("INSERT INTO sessions VALUES ('tested-plantain', '/code/demo', 1767312000)")
             messages = [
                 {"message_id": "s", "role": "system", "content": "frobulate system prompt", "metadata": {}},
                 {"message_id": "u", "role": "user", "content": "please frobulate", "metadata": {"is_user_input": True}},
@@ -585,11 +585,11 @@ class CliTests(unittest.TestCase):
             hermes.mkdir()
             conn = sqlite3.connect(hermes / "state.db")
             conn.executescript(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT);"
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, cwd TEXT, transcript_revision INTEGER DEFAULT 0);"
                 "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,"
                 " role TEXT, content TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL);"
             )
-            conn.execute("INSERT INTO sessions VALUES ('20260102_abc', 'cli', NULL)")
+            conn.execute("INSERT INTO sessions VALUES ('20260102_abc', 'cli', NULL, 0)")
             conn.execute(
                 "INSERT INTO messages (session_id, role, content, timestamp) VALUES"
                 " ('20260102_abc', 'user', 'locate the blorpify helper', 1767323045.0)"
@@ -672,6 +672,9 @@ class CliTests(unittest.TestCase):
             'said "hello': [0],
             r"\bdeploy\b": [1],
             r"line\s+deploy": [1],
+            r"line\n+deploy": [1],
+            r"one\n?two": [3],
+            "first line[^~]*": [1],
             r"tab\there": [2],
             r"C:\\temp": [2],
             "^plain": [4],
@@ -941,9 +944,14 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             config_dir = Path(temporary)
             self.write_sessions(config_dir, 2)
-            found = self.run_cli("search-clanker-history", "needle(?= in session 1)", config_dir=config_dir, home=temporary)
+            (config_dir / ".codex" / "sessions").mkdir(parents=True)
+            (config_dir / ".codex" / "sessions" / "rollout-01a10334-5465-7210-a943-b674c6eea5b6.jsonl").write_text("{}\n")
+            # Python warns about forking the scanner's workers while the threads that search other agents run.
+            found = self.run_cli("search-clanker-history", "needle(?= in session 1)", config_dir=config_dir, home=temporary,
+                                 env={"PYTHONWARNINGS": "always::DeprecationWarning"})
 
         self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertNotIn("fork", found.stderr)
         self.assertIn("needle in session 1", found.stdout)
         self.assertNotIn("session 0", found.stdout)
 

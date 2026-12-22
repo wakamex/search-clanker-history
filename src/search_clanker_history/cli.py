@@ -344,7 +344,7 @@ def _json_form(element):
     if element in (r"\b", r"\B", r"\A", r"\Z", "^", "$"):
         return ""
     if element == r"\n":
-        return r"\\n"  # rg refuses a pattern with a real line break
+        return r"(?:\\n)"  # rg refuses a pattern with a real line break
     try:
         escaped = any(re.fullmatch(element, char, re.DOTALL) for char in '"\\\n\r\t')
     except re.error:  # part of a longer escape, such as \x22 or a group reference
@@ -513,16 +513,16 @@ def _file_buffer(path):
 
 
 def _mmap_extract_lines(mm, size, match_positions):
-    """(line_offset, line_bytes) for each line holding one of the ascending (start, end) positions, once."""
-    results, line_end = [], -1
+    """(line_offset, line_bytes) for each line that one of the ascending (start, end) positions touches, once."""
+    results, at = [], 0
     for start, end in match_positions:
-        if start <= line_end:
-            continue  # another match on a line already taken
-        line_start = mm.rfind(b"\n", 0, start) + 1
-        line_end = mm.find(b"\n", end)
-        if line_end == -1:
-            line_end = size
-        results.append((line_start, bytes(mm[line_start:line_end])))
+        at = max(at, mm.rfind(b"\n", 0, start) + 1)
+        while at < max(end, start + 1):  # [^x] and \s also match the line break between two records
+            line_end = mm.find(b"\n", at)
+            if line_end == -1:
+                line_end = size
+            results.append((at, bytes(mm[at:line_end])))
+            at = line_end + 1
     return results
 
 
@@ -1031,7 +1031,7 @@ def _codex_files(since=None):
     plain .jsonl again when its session resumes, so a compressed file with a plain twin is left out."""
     files = _list_files(_codex_roots(), since, (".jsonl", ".jsonl.zst"))
     plain = {path for _, path, _ in files if path.endswith(".jsonl")}
-    return _unpackable("codex", [f for f in files if f[1] in plain or f[1].removesuffix(".zst") not in plain])
+    return [f for f in files if f[1] in plain or f[1].removesuffix(".zst") not in plain]
 
 
 def _unpackable(source, files):
@@ -1045,7 +1045,7 @@ def _unpackable(source, files):
 
 
 def codex_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
-    files = _codex_files(since)
+    files = _unpackable("codex", _codex_files(since))
     if project_filter:
         _read_codex_projects([path for _, path, _ in files])
     yield from _jsonl_hits(
@@ -1924,6 +1924,15 @@ _INDEX_TABLES = (
 #   files: files read whole: list them, name one's project, load one;
 #   rows: sessions in a database: find it, SQL for each session's id and what changes when it does, load one.
 _PART_STAMPS = "SELECT session_id, COUNT(*), MAX(time_updated) FROM part GROUP BY session_id"
+# Hermes counts the edits made to a session's messages. An older database, without the count, is scanned instead.
+_HERMES_STAMPS = (
+    "SELECT session_id, COUNT(*), MAX(id), (SELECT transcript_revision FROM sessions WHERE id = session_id) "
+    "FROM messages GROUP BY session_id"
+)
+_DEVIN_STAMPS = (
+    "SELECT session_id, COUNT(*), MAX(row_id), (SELECT last_activity_at FROM sessions WHERE id = session_id) "
+    "FROM message_nodes GROUP BY session_id"
+)
 _INDEX_READERS = {
     "claude": ("lines", _claude_files, classify_line, _keep_claude, parse_session_info),
     "codex": ("lines", _codex_files, classify_codex_line, _keep_codex, _codex_session_info),
@@ -1935,8 +1944,8 @@ _INDEX_READERS = {
     "muse": ("files", _muse_files, _muse_project, _muse_load),
     "opencode": ("rows", _opencode_db, _PART_STAMPS, _opencode_load),
     "zcode": ("rows", _zcode_db, _PART_STAMPS, _opencode_load),
-    "hermes": ("rows", _hermes_db, "SELECT session_id, COUNT(*), MAX(id) FROM messages GROUP BY session_id", _hermes_load),
-    "devin": ("rows", _devin_db, "SELECT session_id, COUNT(*), MAX(row_id) FROM message_nodes GROUP BY session_id", _devin_load),
+    "hermes": ("rows", _hermes_db, _HERMES_STAMPS, _hermes_load),
+    "devin": ("rows", _devin_db, _DEVIN_STAMPS, _devin_load),
 }
 # What can change a session without changing its file: the place that names its project, or a write-ahead log.
 _INDEX_OUTSIDE = {
@@ -1965,7 +1974,7 @@ def _index_sources(agent):
     if kind == "rows":  # taken as 1 MB each, which only decides how they are read
         with contextlib.closing(_open_db(where())) as conn:
             return {str(sid): (repr(stamp), None, 1 << 20) for sid, *stamp in conn.execute(how[0])}
-    files = where() if kind == "lines" else _unpackable(agent, _stat_files(where()))
+    files = where() if kind == "lines" else _stat_files(where())
     outside = _INDEX_OUTSIDE.get(agent, lambda path: "")
     return {path: (f"{mtime} {size} {outside(path)}", mtime, size) for mtime, path, size in files}
 
@@ -2135,11 +2144,14 @@ class _Index:
             if known[agent].keys() - found.keys():  # deleted, or added by another search after this one listed them
                 found = _index_sources(agent)
             gone += [known[agent][key][0] for key in known[agent].keys() - found.keys()]
+            changed = []
             for key, (stamp, mtime, size) in found.items():
                 id, *read, old_stamp = known[agent].get(key) or (next(new_id), 0, 0, b"", None)
                 if stamp != old_stamp or present.get(f"{id}.txt", 0) != read[0]:
-                    unread = size * (_ZST_RATIO if key.endswith(".zst") else 1) - read[1]
-                    stale.append((unread, (id, agent, roots[agent], key, stamp), mtime, (agent, key, self._path(id), *read)))
+                    changed.append((mtime, key, size, stamp, id, read))
+            for mtime, key, size, stamp, id, read in _unpackable(agent, changed):  # of the others, what was read before stays
+                unread = size * (_ZST_RATIO if key.endswith(".zst") else 1) - read[1]
+                stale.append((unread, (id, agent, roots[agent], key, stamp), mtime, (agent, key, self._path(id), *read)))
 
         for id in gone:
             self._db.execute("DELETE FROM messages WHERE session = ?", (id,))
@@ -2368,12 +2380,13 @@ def _set_index(value):
         if value == "on":
             _build_index(_agents_with_history(_default_agents()[0]))
         elif value == "off":
+            _write_config("index", False)  # before deleting, or a search that starts meanwhile could build it again
             _delete_index()
-    except (OSError, sqlite3.Error) as e:
+    except Exception as e:
         print(f"error: cannot {'build' if value == 'on' else 'delete'} the index in {_index_dir()}: {e}", file=sys.stderr)
         sys.exit(1)
-    if value != "status":
-        _write_config("index", value == "on")
+    if value == "on":
+        _write_config("index", True)
     print(f"index: {'on' if _read_config().get('index') is True else 'off'}")
     sizes = [size for _, _, size in _stat_files(_index_dir().glob("text/*.txt"))]
     if sizes:
@@ -2571,7 +2584,7 @@ def _main():
     if wants_index is True:
         try:
             index = _Index(names)
-        except (OSError, sqlite3.Error) as e:
+        except Exception as e:  # such as a worker process killed for its memory
             _warn(f"searching the history itself, because the index cannot be used: {e}")
 
     def in_window(hit):
@@ -2612,9 +2625,10 @@ def _main():
             sys.exit(1)
         args.since = start.dt
 
-    # Agents are searched at once, each in a thread, while the first prints. The scanner used without
-    # rg forks worker processes, which is unsafe while other threads run, so it keeps them in turn.
-    pool = concurrent.futures.ThreadPoolExecutor(len(names)) if len(names) > 1 and _find_rg() else None
+    # Agents are searched at once, each in a thread, while the first prints. The scanner used for what rg
+    # cannot search forks worker processes, which is unsafe while other threads run, so it keeps them in turn.
+    in_threads = len(names) > 1 and _rg_accepts(_json_pattern(args.pattern))
+    pool = concurrent.futures.ThreadPoolExecutor(len(names)) if in_threads else None
     if args.limit:
         def newest(name):
             return list(itertools.islice(stream(name, True), args.limit))[::-1]  # oldest first, as printed
