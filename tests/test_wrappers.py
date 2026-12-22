@@ -197,7 +197,7 @@ class WrapperBuildTests(unittest.TestCase):
                 folder.chmod(0o700)
             if os.geteuid() != 0:
                 self.assertEqual(blocked.returncode, 1)
-                self.assertIn("cannot save the default agents", blocked.stderr)
+                self.assertIn("cannot save settings", blocked.stderr)
         self.scenario(check)
 
     def test_an_empty_xdg_config_home_means_the_default_location(self):

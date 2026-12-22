@@ -25,10 +25,13 @@ import multiprocessing
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1893,21 +1896,352 @@ def antigravity_hits(pattern, project_filter, since, newest_first=False, extra=f
     )
 
 
-# Agents this package searches: name -> (hits function, is there history here, label).
+# Agents this package searches: name -> (hits function, function giving where its history is, label).
 SOURCES = {
-    "claude": (claude_hits, lambda: any(r.exists() for r in _claude_roots()), "Claude Code"),
-    "codex": (codex_hits, lambda: any(r.exists() for r in _codex_roots()), "Codex"),
-    "opencode": (opencode_hits, lambda: _opencode_db().exists(), "OpenCode"),
-    "hermes": (hermes_hits, lambda: _hermes_db().exists(), "Hermes"),
-    "antigravity": (antigravity_hits, lambda: (_antigravity_dir() / "brain").exists(), "Antigravity"),
-    "gemini": (gemini_hits, lambda: (_gemini_dir() / "tmp").exists(), "Gemini CLI"),
-    "zcode": (zcode_hits, lambda: _zcode_db().exists(), "Zcode"),
-    "grok": (grok_hits, lambda: (_grok_dir() / "sessions").exists(), "Grok Build"),
-    "devin": (devin_hits, lambda: _devin_db().exists(), "Devin CLI"),
-    "dsh": (dsh_hits, lambda: (_dsh_dir() / "sessions").exists(), "DeepSeek Harness"),
-    "cursor": (cursor_hits, lambda: (_cursor_dir() / "chats").exists(), "Cursor Agent"),
-    "muse": (muse_hits, lambda: (_muse_dir() / "sessions").exists(), "Muse Code"),
+    "claude": (claude_hits, _claude_roots, "Claude Code"),
+    "codex": (codex_hits, _codex_roots, "Codex"),
+    "opencode": (opencode_hits, lambda: [_opencode_db()], "OpenCode"),
+    "hermes": (hermes_hits, lambda: [_hermes_db()], "Hermes"),
+    "antigravity": (antigravity_hits, lambda: [_antigravity_dir() / "brain"], "Antigravity"),
+    "gemini": (gemini_hits, lambda: [_gemini_dir() / "tmp"], "Gemini CLI"),
+    "zcode": (zcode_hits, lambda: [_zcode_db()], "Zcode"),
+    "grok": (grok_hits, lambda: [_grok_dir() / "sessions"], "Grok Build"),
+    "devin": (devin_hits, lambda: [_devin_db()], "Devin CLI"),
+    "dsh": (dsh_hits, lambda: [_dsh_dir() / "sessions"], "DeepSeek Harness"),
+    "cursor": (cursor_hits, lambda: [_cursor_dir() / "chats"], "Cursor Agent"),
+    "muse": (muse_hits, lambda: [_muse_dir() / "sessions"], "Muse Code"),
 }
+
+
+def _has_history(agent):
+    return any(root.exists() for root in SOURCES[agent][1]())
+
+
+# --- Message index -------------------------------------------------------------
+
+# An optional copy of every session's messages and reasoning, without tool traffic, that a search reads instead of
+# the raw history; index-design.md has the reasons and measurements. text/<id>.txt holds one session, one message
+# per line, so the scanners above search it as it is, and index.db holds what each file and each line is. Every
+# search first brings the index up to date, which also removes the sessions the history no longer has.
+
+# Raise this when a change alters which messages a session has or how they are stored; indexes are then rebuilt.
+_INDEX_FORMAT = 1
+_INDEX_TABLES = (
+    "CREATE TABLE sessions(id INTEGER PRIMARY KEY, agent TEXT, root TEXT, key TEXT, stamp TEXT, mtime REAL, project TEXT, "
+    "session TEXT, size INTEGER, read_to INTEGER, tail BLOB, UNIQUE(agent, root, key))",
+    "CREATE TABLE messages(session INTEGER, start INTEGER, time REAL, kind TEXT, role TEXT, "
+    "PRIMARY KEY(session, start)) WITHOUT ROWID",
+)
+
+# How each agent's sessions are listed and read. The kinds are
+#   lines: files that grow by one JSON line per record: list them, classify a line, keep a line, name one's session;
+#   files: files read whole: list them, name one's project, load one;
+#   rows: sessions in a database: find it, SQL for each session's id and what changes when it does, load one.
+_PART_STAMPS = "SELECT session_id, COUNT(*), MAX(time_updated) FROM part GROUP BY session_id"
+_INDEX_READERS = {
+    "claude": ("lines", _claude_files, classify_line, _keep_claude, parse_session_info),
+    "codex": ("lines", _codex_files, classify_codex_line, _keep_codex, _codex_session_info),
+    "antigravity": ("lines", _agy_files, classify_agy_line, _keep_agy, _agy_session_info),
+    "gemini": ("files", _gemini_files, _gemini_project, _gemini_load),
+    "grok": ("files", _grok_files, _grok_project, _grok_load),
+    "dsh": ("files", _dsh_files, _dsh_project, _dsh_load),
+    "cursor": ("files", _cursor_files, _cursor_project, _cursor_load),
+    "muse": ("files", _muse_files, _muse_project, _muse_load),
+    "opencode": ("rows", _opencode_db, _PART_STAMPS, _opencode_load),
+    "zcode": ("rows", _zcode_db, _PART_STAMPS, _opencode_load),
+    "hermes": ("rows", _hermes_db, "SELECT session_id, COUNT(*), MAX(id) FROM messages GROUP BY session_id", _hermes_load),
+    "devin": ("rows", _devin_db, "SELECT session_id, COUNT(*), MAX(row_id) FROM message_nodes GROUP BY session_id", _devin_load),
+}
+# What can change a session without changing its file: the place that names its project, or a write-ahead log.
+_INDEX_OUTSIDE = {
+    "antigravity": lambda path: _agy_session_info(path)[0],
+    "gemini": lambda path: _gemini_project(Path(path)),
+    "cursor": lambda path: _stat_files([Path(f"{path}-wal")]),
+}
+
+
+def _index_dir():
+    if sys.platform == "win32":
+        base = _env_path("LOCALAPPDATA", Path.home() / "AppData" / "Local")
+    else:
+        base = _env_path("XDG_CACHE_HOME", Path.home() / ".cache")
+    return base / "search-history"
+
+
+def _index_root(agent):
+    """The path that tells one history of an agent from another, such as that of a second CLAUDE_CONFIG_DIR."""
+    return str(SOURCES[agent][1]()[0])
+
+
+def _index_sources(agent):
+    """{key: (stamp, mtime, size)} of the agent's sessions now; the stamp changes when a session's messages may have."""
+    kind, where, *how = _INDEX_READERS[agent]
+    if kind == "rows":  # taken as 1 MB each, which only decides how they are read
+        with contextlib.closing(_open_db(where())) as conn:
+            return {str(sid): (repr(stamp), None, 1 << 20) for sid, *stamp in conn.execute(how[0])}
+    files = where() if kind == "lines" else _unpackable(agent, _stat_files(where()))
+    outside = _INDEX_OUTSIDE.get(agent, lambda path: "")
+    return {path: (f"{mtime} {size} {outside(path)}", mtime, size) for mtime, path, size in files}
+
+
+# A file that grew is read on from where the last read stopped if it is the same file, with the same bytes before that
+# point. One that was replaced, as editors do, or changed without growing is read whole, so removed text leaves the index.
+_INDEX_TAIL = 1024
+# Scans are sized in bytes of history. The messages are a small part of those, so a scan of their text takes in fewer.
+_INDEX_RATIO = 10
+
+
+def _tail_hash(f, end):
+    f.seek(max(0, end - _INDEX_TAIL))
+    return hashlib.sha1(b"%d " % os.fstat(f.fileno()).st_ino + f.read(end - f.tell())).digest()
+
+
+def _read_lines_from(path, read_to, tail, classify, keep):
+    """(where reading started, [(dt, type, role, text)], where it stopped, hash of the bytes before that point)."""
+    with _open_session(path) as f:
+        packed = path.endswith(".zst")  # written once, and read as a stream that cannot seek
+        grew = read_to and not packed and os.fstat(f.fileno()).st_size > read_to and _tail_hash(f, read_to) == tail
+        start = read_to if grew else 0
+        if not packed:
+            f.seek(start)
+        messages, end = [], start
+        for line in f:
+            if not line.endswith(b"\n") and not _line_messages(line, classify)[0]:
+                break  # still being written
+            end += len(line)
+            if keep(line, _OPTIONAL_KINDS - {"tool"}):
+                messages += _line_messages(line, classify)[1]
+        return (0, messages, 0, b"") if packed else (start, messages, end, _tail_hash(f, end))
+
+
+def _index_session(job):
+    """Write one session's text file, reading only what was added where its history only grew.
+
+    Returns (project, session id, size of the text, read_to, tail, whether the messages replace the ones it had,
+    [(start in the text, time, type, role)]), or None for a session that cannot be read now.
+    """
+    agent, key, path, size, read_to, tail = job
+    kind, where, *how = _INDEX_READERS[agent]
+    start, text = 0, b""
+    if read_to and size:
+        with contextlib.suppress(OSError), open(path, "rb") as f:
+            text = f.read(size)
+        if len(text) < size:
+            read_to = 0
+    try:
+        if kind == "lines":
+            classify, keep, info = how
+            start, messages, read_to, tail = _read_lines_from(key, read_to, tail, classify, keep)
+            project, sid = info(key)
+        elif kind == "files":
+            project_of, load = how
+            (sid, messages), project = load(Path(key)), project_of(Path(key))
+        else:
+            with contextlib.closing(_open_db(where())) as conn:
+                project, messages = how[1](conn, key)
+            sid = key
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        return None
+    lines = [text] if start else []
+    rows, at = [], sum(map(len, lines))
+    for dt, kind, role, message in messages:
+        if kind != "tool":
+            rows.append((at, dt.timestamp() if dt else None, kind, role))
+            # A message is one line; rg takes a zero byte for a binary file and does not count a byte order mark.
+            message = message.replace("\n", "\v").replace("\0", "").replace("\ufeff", "")
+            lines.append(message.encode("utf-8", "replace") + b"\n")
+            at += len(lines[-1])
+    if rows:
+        with open(f"{path}.new", "wb") as f:
+            f.writelines(lines)
+        os.replace(f"{path}.new", path)  # a search in another process reads the old file or the new one
+    return project, sid, at, read_to, tail, not start, rows
+
+
+def _in_processes(function, jobs):
+    """function(job) for each job, in worker processes where they can be forked; others could not import this module by name."""
+    workers = min(16, os.cpu_count() or 1, len(jobs))
+    if workers < 2 or sys.platform in ("darwin", "win32"):
+        yield from map(function, jobs)
+        return
+    pool = concurrent.futures.ProcessPoolExecutor(
+        workers, multiprocessing.get_context("fork"), signal.signal, (signal.SIGINT, signal.SIG_IGN),
+    )
+    try:
+        yield from pool.map(function, jobs)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _index_form(element):
+    """What a pattern element becomes in the index's text, where a message's line breaks are vertical tabs."""
+    anchors = {"^": r"(?:^|\x0b)", "$": r"(?:\x0b|$)", r"\A": "^", r"\Z": "$"}  # ^ and $ can also be at a line break
+    return anchors.get(element) or re.sub(r"\\(.)", lambda m: r"\x0b" if m[1] == "n" else m[0], element, flags=re.DOTALL)
+
+
+def _message_text(line):
+    return line.decode("utf-8", "replace").rstrip("\n").replace("\v", "\n")
+
+
+class _Index:
+    """The message index, brought up to date when it is opened, for each of the given agents that it can read."""
+
+    def __init__(self, agents):
+        sources = {}
+        for agent in agents:
+            with contextlib.suppress(sqlite3.Error):  # its scan can read a database with other columns, or says what is wrong
+                sources[agent] = _index_sources(agent)
+        folder = _index_dir()
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._text = folder / "text"
+        self._text.mkdir(exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(folder / "index.db", timeout=5, isolation_level=None, check_same_thread=False)
+        try:
+            self._db.execute("PRAGMA cache_spill = OFF")  # other searches can read until the changes are saved
+            self._db.execute("BEGIN IMMEDIATE")  # one process at a time brings it up to date
+            self._create_tables()
+            self._refresh(sources)
+            self._db.execute("COMMIT")
+        except BaseException:
+            self._db.close()  # which undoes the transaction
+            raise
+        self.sessions = {
+            agent: self._query(
+                "SELECT mtime, id, size, project, session FROM sessions WHERE agent = ? AND root = ? AND size > 0 ORDER BY mtime, key",
+                agent, _index_root(agent),
+            )
+            for agent in sources
+        }
+
+    def _query(self, sql, *values):
+        with self._lock:  # agents are searched in threads that share the connection
+            return self._db.execute(sql, values).fetchall()
+
+    def _path(self, id):
+        return str(self._text / f"{id}.txt")
+
+    def _create_tables(self):
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version > _INDEX_FORMAT:
+            raise sqlite3.DatabaseError("a newer version of this program made it")
+        if version < _INDEX_FORMAT:
+            for table in ("sessions", "messages"):
+                self._db.execute(f"DROP TABLE IF EXISTS {table}")
+            for sql in _INDEX_TABLES:
+                self._db.execute(sql)
+            self._db.execute(f"PRAGMA user_version = {_INDEX_FORMAT}")
+
+    def _refresh(self, sources):
+        """Read the sessions that changed and forget those that are gone; sources is {agent: its _index_sources}."""
+        with os.scandir(self._text) as entries:
+            present = {entry.name: entry.stat().st_size for entry in entries}
+        roots, exists = {agent: _index_root(agent) for agent in sources}, functools.lru_cache(maxsize=None)(os.path.exists)
+        known, sizes, gone, stale = {agent: {} for agent in sources}, {}, [], []
+        for agent, root, key, id, *row in self._db.execute("SELECT agent, root, key, id, size, read_to, tail, stamp FROM sessions"):
+            sizes[id] = row[0]
+            if roots.get(agent) == root:
+                known[agent][key] = id, *row
+            elif not exists(root):
+                gone.append(id)
+        new_id = itertools.count(max(sizes, default=0) + 1)
+        for agent, found in sources.items():
+            if known[agent].keys() - found.keys():  # deleted, or added by another search after this one listed them
+                found = _index_sources(agent)
+            gone += [known[agent][key][0] for key in known[agent].keys() - found.keys()]
+            for key, (stamp, mtime, size) in found.items():
+                id, *read, old_stamp = known[agent].get(key) or (next(new_id), 0, 0, b"", None)
+                if stamp != old_stamp or present.get(f"{id}.txt", 0) != read[0]:
+                    unread = size * (_ZST_RATIO if key.endswith(".zst") else 1) - read[1]
+                    stale.append((unread, (id, agent, roots[agent], key, stamp), mtime, (agent, key, self._path(id), *read)))
+
+        for id in gone:
+            self._db.execute("DELETE FROM messages WHERE session = ?", (id,))
+            self._db.execute("DELETE FROM sessions WHERE id = ?", (id,))
+            del sizes[id]
+        stale.sort(key=lambda s: -s[0])  # the largest first, so that none is left running alone at the end
+        jobs, unread = [job for *_, job in stale], sum(s[0] for s in stale)
+        if unread > 256 << 20:
+            print(f"indexing {len(jobs):,} sessions...", file=sys.stderr, flush=True)
+        run = _in_processes if unread > 64 << 20 else map  # starting processes takes longer than reading a little
+        for (_, names, mtime, _), result in zip(stale, run(_index_session, jobs)):
+            if result is None:
+                continue  # unreadable now, such as a file being written; the next search tries again
+            project, sid, size, read_to, tail, replaces, rows = result
+            if replaces:
+                self._db.execute("DELETE FROM messages WHERE session = ?", names[:1])
+            self._db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", ((names[0], *row) for row in rows))
+            if mtime is None:
+                mtime = max((row[1] for row in rows if row[1]), default=0)
+            self._db.execute(
+                "REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*names, mtime, project, sid, size, read_to, tail),
+            )
+            sizes[names[0]] = size
+        for name in present.keys() - {f"{id}.txt" for id, size in sizes.items() if size}:  # or left by an interrupted run
+            os.unlink(self._text / name)
+
+    def hits(self, agent, pattern, project_filter, since, newest_first=False, session=None):
+        """The same hits as the agent's own function gives without tool messages."""
+        since_ts, files, sessions = since.timestamp() if since else float("-inf"), [], {}
+        for mtime, id, size, project, sid in self.sessions[agent]:
+            if mtime >= since_ts and (not project_filter or project_filter(project)) and _in_session(sid, session):
+                files.append((mtime, self._path(id), size * _INDEX_RATIO))
+                sessions[self._path(id)] = id, project, sid
+        regex = _message_regex(pattern)
+
+        def read(path, offset, line):
+            text = _message_text(line)
+            if not regex.search(text):
+                return
+            id, project, sid = sessions[path]
+            # No record means that another process has just rewritten the file.
+            for when, kind, role in self._query("SELECT time, kind, role FROM messages WHERE session = ? AND start = ?", id, offset):
+                yield Hit(agent, project, sid, _from_epoch(when), kind, role, text, lambda b, a, x: self._context(id, offset, b, a, x))
+
+        found = _scan_hits(files, _rewrite_pattern(pattern, _index_form), read, newest_first)
+        in_database = _INDEX_READERS[agent][0] == "rows"
+        yield from sorted(found, key=_hit_time) if in_database and not newest_first else found  # as _db_hits orders them
+
+    def _context(self, id, offset, before, after, extra):
+        """The (type, role, text) of the messages the search would show around the one at `offset`."""
+        def nearest(side, order, n):
+            return self._query(
+                f"SELECT start, kind, role FROM messages WHERE session = ? AND start {side} ? AND (kind != 'thinking' OR ?) "
+                f"ORDER BY start {order} LIMIT ?", id, offset, "thinking" in extra, max(n, 0),
+            )
+
+        def entry(start, kind, role):
+            f.seek(start)
+            return kind, role, _message_text(f.readline())
+
+        try:
+            with open(self._path(id), "rb") as f:
+                return [entry(*m) for m in nearest("<", "DESC", before)[::-1]], [entry(*m) for m in nearest(">", "ASC", after)]
+        except OSError:
+            return [], []
+
+
+def _delete_index():
+    folder = _index_dir()
+    if (folder / "text").exists():
+        shutil.rmtree(folder / "text")
+    for path in folder.glob("index.db*"):
+        path.unlink()
+    with contextlib.suppress(OSError):  # not made yet, or holding something else
+        folder.rmdir()
+
+
+def _build_index(agents):
+    """Make the index anew, or leave nothing of it behind."""
+    _delete_index()
+    try:
+        _Index(agents)
+    except BaseException:
+        _delete_index()
+        raise
+
+
+# --- Settings --------------------------------------------------------------------
 
 
 def _config_path():
@@ -1922,6 +2256,7 @@ def _warn(message):
     print(f"warning: {message}", file=sys.stderr)
 
 
+@functools.lru_cache(maxsize=None)
 def _read_config():
     """The saved settings as a dict; a missing, unreadable, or malformed file reads as empty, with a warning."""
     path = _config_path()
@@ -1955,14 +2290,12 @@ def _read_config_agents():
     return agents or None
 
 
-def _write_config_agents(agents):
-    """Save the default agents (None removes the setting), keeping any other saved settings."""
+def _write_config(key, value):
+    """Save one setting (None removes it), keeping any others."""
     path = _config_path()
-    data = _read_config()
-    if agents is None:
-        data.pop("agents", None)
-    else:
-        data["agents"] = agents
+    data = {k: v for k, v in _read_config().items() if k != key}
+    if value is not None:
+        data[key] = value
     try:
         if data:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -1972,8 +2305,9 @@ def _write_config_agents(agents):
         else:
             path.unlink(missing_ok=True)
     except OSError as e:
-        print(f"error: cannot save the default agents in {path}: {e}", file=sys.stderr)
+        print(f"error: cannot save settings in {path}: {e}", file=sys.stderr)
         sys.exit(1)
+    _read_config.cache_clear()
     _read_config_agents.cache_clear()
 
 
@@ -2026,14 +2360,41 @@ def _set_default_agents(values):
     if not values:
         _show_default_agents()
     elif values == ["reset"]:
-        _write_config_agents(None)
+        _write_config("agents", None)
         _show_default_agents()
     elif values == ["all"] or "all" not in values and "reset" not in values:
-        _write_config_agents(values)
+        _write_config("agents", values)
         _show_default_agents()
     else:
         print("error: use 'all' or 'reset' alone, or a list of agents", file=sys.stderr)
         sys.exit(2)
+
+
+def _agents_with_history(names=None):
+    """The named agents, or every agent, whose history is on this machine."""
+    return [name for name in names or SOURCES if name in SOURCES and _has_history(name)]
+
+
+def _set_index(value):
+    """Handle `--index VALUE`: build the index and use it from now on, delete it and stop, or show which it is."""
+    started = time.monotonic()
+    try:
+        if value == "on":
+            _build_index(_agents_with_history(_default_agents()[0]))
+        elif value == "off":
+            _delete_index()
+    except (OSError, sqlite3.Error) as e:
+        print(f"error: cannot {'build' if value == 'on' else 'delete'} the index in {_index_dir()}: {e}", file=sys.stderr)
+        sys.exit(1)
+    if value != "status":
+        _write_config("index", value == "on")
+    print(f"index: {'on' if _read_config().get('index') is True else 'off'}")
+    sizes = [size for _, _, size in _stat_files(_index_dir().glob("text/*.txt"))]
+    if sizes:
+        built = f", read in {time.monotonic() - started:.1f} seconds" if value == "on" else ""
+        print(f"sessions: {len(sizes):,}, with {sum(sizes) / 1e6:,.1f} MB of messages{built}")
+    print(f"index folder: {_index_dir()}")
+    print(f"settings file: {_config_path()}")
 
 
 class _VersionAction(argparse.Action):
@@ -2107,6 +2468,12 @@ def _main():
         help="Show the agents searched by default, or save a new default: a list of agents, "
         "'all' for every agent with history, or 'reset' for the package's own default",
     )
+    parser.add_argument(
+        "--index", nargs="?", const="status", choices=["on", "off", "status"],
+        help="'on' keeps a copy of every session's messages, without tool output, and searches that instead of the "
+        "history itself, which is faster on a large history; each search updates the copy first. 'off' deletes it. "
+        "Without a value, show which is set",
+    )
     parser.add_argument("-p", "--project", help="Filter to project (substring match on dir name)")
     parser.add_argument(
         "-P", "--exclude-project", action="append", metavar="TEXT",
@@ -2161,8 +2528,13 @@ def _main():
         "--until", type=_parse_time_arg, metavar="TIME",
         help="Only messages at/before TIME (ISO 8601 or relative)",
     )
-    args = parser.parse_args()
+    args, started = parser.parse_args(), time.monotonic()
 
+    if args.index:
+        if args.pattern is not None or args.agent or args.default_agents is not None:
+            parser.error("--index changes a setting and cannot be combined with a search, --agent or --default-agents")
+        _set_index(args.index)
+        return
     if args.default_agents is not None:
         if args.pattern is not None or args.agent:
             parser.error("--default-agents changes a setting and cannot be combined with a search or --agent")
@@ -2195,11 +2567,11 @@ def _main():
         names, missing = list(sources), []
     elif args.agent:
         names = list(dict.fromkeys(args.agent))
-        missing = [n for n in names if not SOURCES[n][1]()]
+        missing = [n for n in names if not _has_history(n)]
     else:
-        names = [n for n in (scoped if scoped is not None else SOURCES) if n in SOURCES and SOURCES[n][1]()]
+        names = _agents_with_history(scoped)
         missing = [] if names else (scoped or ["agent"])
-    unsearched = [SOURCES[n][2] for n in SOURCES if scoped is not None and n not in names and SOURCES[n][1]()]
+    unsearched = [SOURCES[n][2] for n in _agents_with_history() if scoped is not None and n not in names]
     hint = (f"not searched: {', '.join(unsearched)}; the default agents come from the {source}, "
             f"use --agent or `{parser.prog} --default-agents all`") if unsearched else None
     if missing:
@@ -2209,6 +2581,12 @@ def _main():
         sys.exit(1)
 
     extra = frozenset(kind for kind, on in (("tool", args.tools), ("thinking", args.thinking)) if on)
+    index, wants_index = None, None if args.file or args.tools else _read_config().get("index", "unset")
+    if wants_index is True:
+        try:
+            index = _Index(names)
+        except (OSError, sqlite3.Error) as e:
+            _warn(f"searching the history itself, because the index cannot be used: {e}")
 
     def in_window(hit):
         if args.since or args.until:
@@ -2226,6 +2604,8 @@ def _main():
     def search(name, pattern, newest_first):
         if name in sources:
             return sources[name](pattern, newest_first)
+        if index and name in index.sessions:
+            return index.hits(name, pattern, projects, args.since, newest_first, args.session)
         return SOURCES[name][0](
             pattern, projects, args.since, newest_first=newest_first, extra=extra, session=args.session,
         )
@@ -2321,6 +2701,9 @@ def _main():
             print(hint, file=sys.stderr)
     else:
         print(f"\n{DIM()}{printed_count} match(es){RESET()}")
+    seconds = time.monotonic() - started
+    if wants_index == "unset" and seconds > 3 and sys.stdout.isatty() and sys.stderr.isatty():
+        print(f"tip: that took {seconds:.0f} seconds; `{parser.prog} --index on` makes searches faster (see --help)", file=sys.stderr)
 
 
 if __name__ == "__main__":

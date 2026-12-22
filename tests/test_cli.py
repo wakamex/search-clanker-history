@@ -26,7 +26,8 @@ def record(role, text, timestamp):
 class CliTests(unittest.TestCase):
     def run_cli(self, *args, config_dir=None, home=None, tz="UTC"):
         env = dict(os.environ, NO_COLOR="1", TZ=tz)
-        for name in ("CODEX_HOME", "HERMES_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "GROK_HOME", "DSH_HOME", "DEVIN_SESSIONS_DIR"):
+        for name in ("CODEX_HOME", "HERMES_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "GROK_HOME", "DSH_HOME", "DEVIN_SESSIONS_DIR",
+                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
             env.pop(name, None)
         if home is not None:
             env["HOME"] = str(home)
@@ -179,7 +180,7 @@ class CliTests(unittest.TestCase):
                 "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);"
                 "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);"
                 "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,"
-                " time_created INTEGER, data TEXT);"
+                " time_created INTEGER, time_updated INTEGER, data TEXT);"
             )
             conn.execute("INSERT INTO session VALUES ('ses_abc12345', '/code/demo')")
             conn.execute("INSERT INTO message VALUES ('m1', 'ses_abc12345', ?)", (json.dumps({"role": "user"}),))
@@ -190,7 +191,7 @@ class CliTests(unittest.TestCase):
             ]
             for pid, mid, created, data in parts:
                 conn.execute(
-                    "INSERT INTO part VALUES (?, ?, 'ses_abc12345', ?, ?)", (pid, mid, created, json.dumps(data))
+                    "INSERT INTO part VALUES (?, ?, 'ses_abc12345', ?, ?, ?)", (pid, mid, created, created, json.dumps(data))
                 )
             conn.commit()
             conn.close()
@@ -273,11 +274,11 @@ class CliTests(unittest.TestCase):
             conn.executescript(
                 "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);"
                 "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);"
-                "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+                "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);"
             )
             conn.execute("INSERT INTO session VALUES ('ses_abc12345', '/code/demo')")
             conn.execute("INSERT INTO message VALUES ('m1', 'ses_abc12345', ?)", (json.dumps({"role": "assistant"}),))
-            conn.execute("INSERT INTO part VALUES ('p1', 'm1', 'ses_abc12345', 1767312004000, ?)",
+            conn.execute("INSERT INTO part VALUES ('p1', 'm1', 'ses_abc12345', 1767312004000, 1767312004000, ?)",
                          (json.dumps({"type": "reasoning", "text": "the wibble is opencode's"}),))
             conn.commit()
             conn.close()
@@ -354,11 +355,11 @@ class CliTests(unittest.TestCase):
             conn.executescript(
                 "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT);"
                 "CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);"
-                "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);"
+                "CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);"
             )
             conn.execute("INSERT INTO session VALUES ('sess_zc1', '/code/demo')")
             conn.execute("INSERT INTO message VALUES ('m1', 'sess_zc1', ?)", (json.dumps({"role": "assistant"}),))
-            conn.execute("INSERT INTO part VALUES ('p1', 'm1', 'sess_zc1', 1767323046000, ?)",
+            conn.execute("INSERT INTO part VALUES ('p1', 'm1', 'sess_zc1', 1767323046000, 1767323046000, ?)",
                          (json.dumps({"type": "text", "text": "the wuzzle is fixed"}),))
             conn.commit()
             conn.close()
