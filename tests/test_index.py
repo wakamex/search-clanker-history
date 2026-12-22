@@ -231,7 +231,7 @@ class IndexTests(unittest.TestCase):
         )
         source = "".join(map(inspect.getsource, stored_by))
         self.assertEqual(
-            (cli._INDEX_FORMAT, hashlib.sha1(source.encode()).hexdigest()[:10]), (1, "34b2a81518"),
+            (cli._INDEX_FORMAT, hashlib.sha1(source.encode()).hexdigest()[:10]), (1, "5c164c843b"),
             "if this change alters which messages a session has, or their text, raise _INDEX_FORMAT; then update both values",
         )
 

@@ -881,11 +881,14 @@ def _has_any(line, markers):
     return any(m in line for m in markers)
 
 
-_CLAUDE_REQUEST = (b'{"type":"api-request-blob"', b'{"type": "api-request-blob"')
+_CLAUDE_REQUEST = _type_markers("api-request-blob")
 
 
 def _keep_claude(line, extra):
-    return "tool" in extra or not line.startswith(_CLAUDE_REQUEST) and (_has_any(line, _TEXT) or not _has_any(line, _TOOL))
+    if "tool" in extra:
+        return True
+    # The type of these comes first, but rg's output has the file's path before it.
+    return not _has_any(line[:4096], _CLAUDE_REQUEST) and (_has_any(line, _TEXT) or not _has_any(line, _TOOL))
 
 
 # Codex message lines start `{"timestamp":...,("ordinal":N,)"type":"response_item","payload":{"type":"message"`;
@@ -1128,15 +1131,19 @@ def _mentioning(rows, pattern):
         mentions = _mentions(pattern)
         return {key for key, text in rows if mentions(text)}
     keys = []
-    with tempfile.TemporaryFile() as found:  # a pipe could fill up while rows are still being written
-        # -M 1 prints a line's number without its text
-        cmd = [*_rg_command(), "-a", "-n", "-M", "1", "-e", _json_pattern(pattern), "-"]
-        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=found, stderr=subprocess.DEVNULL) as rg:
+    cmd = [*_rg_command(), "-a", "-n", "-M", "1", "-e", _json_pattern(pattern), "-"]  # -M 1 leaves a line's text out
+    with (
+        concurrent.futures.ThreadPoolExecutor(1) as thread,  # rg would wait for its output to be read before reading more
+        subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as rg,
+    ):
+        found = thread.submit(rg.stdout.readlines)
+        try:
             for key, text in rows:
                 keys.append(key)
                 rg.stdin.write(text + b"\n")
-        found.seek(0)
-        return {keys[int(line.split(b":", 1)[0]) - 1] for line in found}
+        finally:
+            rg.stdin.close()
+        return {keys[int(line.split(b":", 1)[0]) - 1] for line in found.result()}
 
 
 def _db_hits(source, db_path, pattern, project_filter, since, text_sql, load_session, newest_first, session=None):
