@@ -1991,12 +1991,25 @@ def _tail_hash(f, end):
     return hashlib.sha1(b"%d " % os.fstat(f.fileno()).st_ino + f.read(end - f.tell())).digest()
 
 
+def _grew(f, read_to, tail):
+    """Whether the file still holds what was read before, and more."""
+    return os.fstat(f.fileno()).st_size > read_to and _tail_hash(f, read_to) == tail
+
+
+def _unread(path, size, read_to, tail):
+    """About how many bytes of a session have to be read: all of them, unless it only grew."""
+    if read_to:
+        with contextlib.suppress(OSError), open(path, "rb") as f:
+            if _grew(f, read_to, tail):
+                return size - read_to
+    return size * (_ZST_RATIO if path.endswith(".zst") else 1)
+
+
 def _read_lines_from(path, read_to, tail, classify, keep):
     """(where reading started, [(dt, type, role, text)], where it stopped, hash of the bytes before that point)."""
     with _open_session(path) as f:
         packed = path.endswith(".zst")  # written once, and read as a stream that cannot seek
-        grew = read_to and not packed and os.fstat(f.fileno()).st_size > read_to and _tail_hash(f, read_to) == tail
-        start = read_to if grew else 0
+        start = read_to if read_to and _grew(f, read_to, tail) else 0
         if not packed:
             f.seek(start)
         messages, end = [], start
@@ -2091,23 +2104,24 @@ class _Index:
         self._text = folder / "text"
         self._text.mkdir(exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(folder / "index.db", timeout=5, isolation_level=None, check_same_thread=False)
+        # While another search brings it up to date this one waits, but no longer than a scan of a large history takes.
+        self._db = sqlite3.connect(folder / "index.db", timeout=20, isolation_level=None, check_same_thread=False)
         try:
             self._db.execute("PRAGMA cache_spill = OFF")  # other searches can read until the changes are saved
             self._db.execute("BEGIN IMMEDIATE")  # one process at a time brings it up to date
             self._create_tables()
             self._refresh(sources)
+            self.sessions = {  # as this search left them, before another one can change them
+                agent: self._query(
+                    "SELECT mtime, id, size, project, session FROM sessions WHERE agent = ? AND root = ? AND size > 0 ORDER BY mtime, key",
+                    agent, _index_root(agent),
+                )
+                for agent in sources
+            }
             self._db.execute("COMMIT")
         except BaseException:
             self._db.close()  # which undoes the transaction
             raise
-        self.sessions = {
-            agent: self._query(
-                "SELECT mtime, id, size, project, session FROM sessions WHERE agent = ? AND root = ? AND size > 0 ORDER BY mtime, key",
-                agent, _index_root(agent),
-            )
-            for agent in sources
-        }
 
     def _query(self, sql, *values):
         with self._lock:  # agents are searched in threads that share the connection
@@ -2147,11 +2161,12 @@ class _Index:
             changed = []
             for key, (stamp, mtime, size) in found.items():
                 id, *read, old_stamp = known[agent].get(key) or (next(new_id), 0, 0, b"", None)
-                if stamp != old_stamp or present.get(f"{id}.txt", 0) != read[0]:
-                    changed.append((mtime, key, size, stamp, id, read))
+                held = present.get(f"{id}.txt", 0)
+                if stamp != old_stamp or held != read[0]:
+                    changed.append((mtime, key, size, stamp, id, read if held >= read[0] else (0, 0, b"")))
             for mtime, key, size, stamp, id, read in _unpackable(agent, changed):  # of the others, what was read before stays
-                unread = size * (_ZST_RATIO if key.endswith(".zst") else 1) - read[1]
-                stale.append((unread, (id, agent, roots[agent], key, stamp), mtime, (agent, key, self._path(id), *read)))
+                job = agent, key, self._path(id), *read
+                stale.append((_unread(key, size, *read[1:]), (id, agent, roots[agent], key, stamp), mtime, job))
 
         for id in gone:
             self._db.execute("DELETE FROM messages WHERE session = ?", (id,))

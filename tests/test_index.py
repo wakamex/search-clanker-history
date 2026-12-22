@@ -126,6 +126,19 @@ class IndexTests(unittest.TestCase):
         self.session("a", "second needle", mode="a")
         self.assertEqual(self.found("needle"), ["first needle", "second needle"])
 
+    def test_a_session_that_must_be_read_whole_counts_in_full(self):
+        """Many of them would otherwise be read by one process, while other searches wait."""
+        path = self.session("a", "needle")
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            tail = cli._tail_hash(f, size)
+        self.assertEqual(cli._unread(str(path), size, size, tail), size)  # touched, or edited in place
+        self.session("a", "more", mode="a")
+        grown = path.stat().st_size
+        self.assertEqual(cli._unread(str(path), grown, size, tail), grown - size)
+        path.write_text(path.read_text().replace("needle", "noodle"))
+        self.assertEqual(cli._unread(str(path), grown, size, tail), grown)
+
     def test_text_edited_out_of_a_session_leaves_the_index(self):
         self.turn_on()
         path = self.session("a", "the key is s3cret", "x" * 2000)
