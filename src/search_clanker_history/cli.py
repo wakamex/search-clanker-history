@@ -629,6 +629,10 @@ class _RgRejectedPattern(Exception):
     """rg exited with a usage error and no output, e.g. for a regex only Python's re accepts."""
 
 
+def _rg_rejects(pattern):
+    return subprocess.run([_find_rg(), "-q", "-i", "-e", pattern, "-"], input=b"", capture_output=True).returncode == 2
+
+
 def _scan_rg(pattern, paths, keep=None, line_prefix=None):
     """Stream (path, line_offset, line_bytes) from rg without buffering its output.
 
@@ -651,8 +655,8 @@ def _scan_rg(pattern, paths, keep=None, line_prefix=None):
                 continue
             m = _RG_LINE_RE.match(raw, 0, 4096)
             if m:
-                yield os.fsdecode(m.group(1)), int(m.group(2)), raw[m.end():].rstrip(b"\r\n")
-        if proc.wait() == 2 and not found:
+                yield os.fsdecode(m.group(1)), int(m.group(2)), raw[m.end():].removesuffix(b"\n")
+        if proc.wait() == 2 and not found and _rg_rejects(pattern):  # else it could not read a file
             raise _RgRejectedPattern
     finally:
         proc.kill()

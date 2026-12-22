@@ -912,6 +912,20 @@ class CliTests(unittest.TestCase):
         self.assertIn("session 1", found.stdout)
         self.assertIn("session 2", found.stdout)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    @unittest.skipUnless(shutil.which("rg"), "needs ripgrep")
+    def test_an_unreadable_session_does_not_send_the_search_to_the_python_scanner(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config_dir = Path(temporary)
+            self.write_sessions(config_dir, 2)
+            next((config_dir / "projects" / "-code-demo").iterdir()).chmod(0)
+            nothing = self.run_cli("search-clanker-history", "no-such-text", config_dir=config_dir, home=temporary)
+            one = self.run_cli("search-clanker-history", "needle", config_dir=config_dir, home=temporary)
+
+        self.assertIn("No matches found.", nothing.stdout)
+        self.assertEqual(nothing.stderr, "")  # the Python scanner gives a tip to install a faster one
+        self.assertIn("1 match(es)", one.stdout)
+
     def test_pattern_rejected_by_ripgrep_falls_back_to_the_python_scanner(self):
         with tempfile.TemporaryDirectory() as temporary:
             config_dir = Path(temporary)
