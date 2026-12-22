@@ -1,5 +1,7 @@
 # Performance ideas, ranked
 
+These are the measurements and ideas from when searches were first made faster. The later work, on 20 GB with compressed Codex sessions, and the optional index that came out of it are in [index-design.md](index-design.md).
+
 Searches over this host's history (about 15 GB: 1.7 GB of Claude Code, 13 GB of Codex rollouts, small OpenCode and Hermes databases) were slow for common patterns. The search for `deadline` took 13.4 seconds and gained nothing from `--since`.
 
 Measuring showed the time was not in ripgrep. ripgrep scans all 15 GB in about 3 seconds. The cost was Python handling about 1 GB of matching lines, mostly Codex and Claude tool results: the old code buffered all of ripgrep's output, decoded it, and parsed every line as JSON even though tool entries are hidden by default. Context lines (`-A`/`-B`) re-read each file from the start for every hit.
@@ -13,10 +15,10 @@ The scores below rate each idea out of 100 by expected benefit for how people us
 | 80 | Add `-n N`: scan files newest first in batches, order matches newest first within a file, and stop once N are found | Done |
 | 70 | Fetch context lines by seeking to the match's byte offset (forward for `-A`, backward in 64 KB chunks for `-B`) instead of re-reading the file from the start | Done |
 | 45 | Skip the project filter's non-matching files before scanning (Claude: from the path; Codex: from the cached working directory) | Done |
-| 40 | Keep a persistent full-text index of all history | Not done: it needs invalidation as sessions grow, doubles the disk footprint, and the remaining cost is bounded below by ripgrep's 3 second scan |
+| 40 | Keep a persistent full-text index of all history | Done as an option that stores only messages, as plain text; see [index-design.md](index-design.md) |
 | 30 | Skip lines above a size limit in ripgrep with `--max-columns` | Not done: it would silently drop very long user messages and cut the remaining 1 GB transfer only for tool-heavy queries |
 | 25 | Remember per-file results between runs keyed by size and mtime | Not done: complexity close to the index with a smaller gain |
-| 15 | Parallelize the SQLite agents | Not done: both databases are a few megabytes |
+| 15 | Parallelize the SQLite agents | Done differently once the databases reached hundreds of megabytes: their rows are passed to ripgrep |
 | 10 | Avoid scanning `archived_sessions` for Codex | Not done: they are 3% of the data |
 
 ## Measured result
@@ -68,7 +70,7 @@ Limits found while building it:
 - A file shorter than its recorded position (rewritten or truncated) must be reindexed from the start, and a Codex rollout moved from `sessions` to `archived_sessions` must be matched by session id or its messages are indexed twice.
 - The trigram tokenizer needs SQLite 3.34 or newer built with FTS5. Older builds fall back to scanning.
 
-Fit: a 500 times speedup for the common queries at a small disk cost, and the index can be rebuilt from the history at any time. The scan path stays as the fallback and as the reference for correctness.
+Fit: a 500 times speedup for the common queries at a small disk cost, but only for plain text of three characters or more.
 
 ## DuckDB and Polars
 
@@ -97,9 +99,9 @@ Hit counts match the scanning search (778 for `deadline`). The DuckDB file is 19
 
 Tradeoffs: DuckDB covers every query except `--tools` in about 0.1 seconds, including regular expressions and short patterns that the trigram index cannot answer, and it is smaller on disk. FTS5 is faster for plain literals, needs no new dependency, and ships with Python. DuckDB adds a wheel of tens of megabytes and permits only one writer, so two `sch` runs refreshing the index at once need a lock or a retry.
 
-## Decision: no persistent index for now
+## Decision: an optional index of plain text
 
-Searches stay on the scanning path. A persistent index (SQLite FTS5 or DuckDB) would cut a common search from 5.4 seconds to roughly 0.25 seconds end to end, but it adds a second copy of every message, staleness and locking cases, and a first-run build. Revisit it if unbounded searches over the whole history become routine. The prototype in `prototypes/fts_index.py` and the measurements above are the starting point; the DuckDB variant answers regular expressions and short patterns that the FTS5 variant cannot.
+`sch --index on` keeps the messages of each session in a text file and scans those files with ripgrep. It answers every pattern, which neither prototype above does, and needs no new dependency. [index-design.md](index-design.md) has the comparison and explains why the index is off by default.
 
 ## Anchored line prefix for Codex
 

@@ -80,6 +80,7 @@ sch <pattern> [options]
 | `--agent AGENT` | Search one agent's history: `claude`, `codex`, `opencode`, `hermes`, `antigravity`, `gemini`, `zcode`, `grok`, `devin`, `dsh`, `cursor`, or `muse`. Repeat the flag to search several. Overrides the default agents for this search |
 | `--file PATH` | Search a chat log instead of agent history (repeatable). See Chat logs below |
 | `--default-agents [AGENT ...]` | Show or save the agents searched by default (see Packages) |
+| `--index [on\|off]` | Turn the index of messages on or off, or show whether it is on (see Index) |
 | `-p`, `--project` | Filter to a project (substring match on dir name) |
 | `-P`, `--exclude-project TEXT` | Leave out projects whose name contains TEXT, ignoring case (repeatable), such as `-P nvme-claude-tmp` for scratch directories |
 | `-s`, `--session ID` | Only the session whose id starts with ID, such as the 8 characters a result header shows |
@@ -92,7 +93,7 @@ sch <pattern> [options]
 | `--after PATTERN` | Start at the most recent message matching PATTERN and show the messages from it on. PATTERN for the search itself may then be left out to show every message. `-p`, `-s`, `--since`, and `--until` narrow which message it starts at; `-t` applies only to the messages shown |
 | `--json` | One JSON object per line for each match: `time`, `agent`, `project`, `session` (full id), `kind`, `role`, the whole `text`, and the `before` and `after` context messages |
 | `--until TIME` | Only messages at/before TIME (same formats as `--since`) |
-| `-n`, `--limit N` | Only the N most recent matches (printed oldest first). Scans newest files first and stops as soon as N are found |
+| `-n`, `--limit N` | Only the N most recent matches, by the time of each message (printed oldest first). Reads the newest files first and stops when no older file can hold a newer match |
 | `--tools` | Include tool_use/tool_result messages (hidden by default) |
 | `--thinking` | Include the agents' reasoning, shown as `[thinking]`, where their history keeps it as text (hidden by default) |
 | `--no-color` | Disable colored output |
@@ -134,7 +135,7 @@ Every agent is reduced to user messages, assistant messages, and tool calls and 
 
 Databases are opened read-only.
 
-Grok Build and Cursor record no time for each message, so every message takes its session's start time, and `--since`, `--until`, and `--after` work per session for them. DeepSeek Harness sessions need Python 3.14 or the `zstd` command to decompress. Devin keeps every version of a conversation, so a message repeated in a later version is shown once. Cursor stores reasoning redacted, so `--thinking` finds none there. Muse keeps its full reasoning encrypted, so `--thinking` finds its reasoning summaries.
+Grok Build and Cursor record no time for each message, so every message takes its session's start time, and `--since`, `--until`, and `--after` work per session for them. DeepSeek Harness sessions and the older Codex sessions are compressed, and need Python 3.14 or the `zstd` command; without either, a search says how many sessions it left out. Devin keeps every version of a conversation, so a message repeated in a later version is shown once. Cursor stores reasoning redacted, so `--thinking` finds none there. Muse keeps its full reasoning encrypted, so `--thinking` finds its reasoning summaries.
 
 Reasoning is searchable only where the history keeps it as text. Claude Code thinking blocks are text unless the model returned them redacted. Codex stores reasoning encrypted and keeps a readable summary only for some models, so most Codex reasoning cannot be searched. OpenCode and Zcode reasoning parts, the Hermes `reasoning` column, Antigravity thoughts, and Gemini CLI thoughts are text.
 
@@ -153,6 +154,20 @@ Each message is searched and printed as `SENDER: TEXT`, so `^NAME:` matches the 
 sch "^Ann Lee:.*deadline" --file chat.txt -B 1 -A 1
 ```
 
+## Index
+
+On a large history, `sch --index on` makes searches faster. It copies the messages of every session, without tool calls and their output, to a folder of its own, and from then on searches read the copy. Every search first adds what is new and removes what was deleted, so the results are the same as without it. Nothing runs in the background.
+
+```bash
+sch --index on     # build the index and search it from now on
+sch --index        # show whether it is on, how large it is, and where
+sch --index off    # delete it
+```
+
+It is off by default because it is a second copy of your conversations, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 0.57 GB and 15 to 30 seconds to build. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
+
+Searches with `--tools` or `--file` do not use the index, because it has neither tool output nor chat logs. See [index-design.md](https://github.com/wakamex/search-clanker-history/blob/main/index-design.md) for how it works, why it is optional, and the measurements.
+
 ## Performance
 
 Searches use the fastest available engine:
@@ -163,11 +178,11 @@ Searches use the fastest available engine:
 | [hyperscan](https://pypi.org/project/hyperscan/) | 0.15s | install with `[hyperscan]` extra |
 | stdlib (mmap + multiprocessing) | 0.64s | nothing |
 
-The tool uses whichever engine is available, in the order above. 
+The tool uses whichever engine is available, in the order above.
 
-Tool output is the bulk of agent history, so ripgrep's matching lines are streamed and tool-only lines are dropped by a byte check before they are decoded or parsed. `--since` skips files last modified before it, `-n` stops reading older files once enough matches are found, and `-A`/`-B` read only the lines around each match. On 15 GB of history a common word takes about 3 seconds on a quiet machine, `--since 1d` takes under a second, and `-n 20` takes about a second. Searching 13 GB of Codex history for one word, the median of 5 alternating pairs was 4.8 seconds for the search and 16.7 seconds for `grep -rli`, which only lists file names; `rg -li` took 4.0 seconds and also lists only file names. See [performance.md](https://github.com/wakamex/search-clanker-history/blob/main/performance.md) for the measurements and the ideas considered.
+On 20 GB of history from 12 agents, on a busy 32-core machine, a search for a common word took 24 seconds, or 4 for its 20 newest matches and 2.4 for the last day. With the index these took 3, 0.8 and 0.5 seconds. On 1 GB of history the same word took 1.0 seconds without the index and 0.2 with it.
 
-The SQLite histories are filtered inside the database and then matched in Python.
+Tool output is the bulk of agent history, so ripgrep's matching lines are streamed and tool-only lines are dropped by a byte check before they are decoded or parsed. Rows of the SQLite histories are passed to ripgrep as well. `--since` skips files last modified before it, `-n` stops reading older files once no newer match can turn up, and `-A`/`-B` read only the lines around each match. See [performance.md](https://github.com/wakamex/search-clanker-history/blob/main/performance.md) for earlier measurements and the ideas considered.
 
 ## Claude Code Skill
 
