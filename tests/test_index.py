@@ -295,6 +295,7 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(self.found("needle.and", **without), ["a needle\nand thread"])
         self.assertEqual(self.found("^and|needle$", **without), [])
         self.assertEqual(self.found("thread[^x]*", **without), ["a needle\nand thread"])
+        self.assertEqual(self.found(r"thread\s|nothing", **without), ["nothing"])  # the first match ends with the line
 
     def test_text_that_would_upset_the_scanner_is_searched(self):
         self.turn_on()

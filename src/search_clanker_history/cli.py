@@ -570,7 +570,7 @@ def _search_file_re(args):
             positions, pos = [], 0
             while (m := regex_b.search(buffer, pos)) is not None:
                 positions.append((m.start(), m.end()))
-                line_end = buffer.find(b"\n", m.end())
+                line_end = buffer.find(b"\n", max(m.start(), m.end() - 1))  # the match may end with the line break
                 if line_end == -1:
                     break
                 pos = line_end + 1  # one match per line is enough to keep it
