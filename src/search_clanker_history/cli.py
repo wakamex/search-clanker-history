@@ -1968,13 +1968,16 @@ def _index_root(agent):
     return str(SOURCES[agent][1]()[0])
 
 
-def _index_sources(agent):
-    """{key: (stamp, mtime, size)} of the agent's sessions now; the stamp changes when a session's messages may have."""
+def _index_sources(agent, path=None):
+    """{key: (stamp, mtime, size)} of the agent's sessions now, or of the one in this file.
+
+    The stamp changes when a session's messages may have.
+    """
     kind, where, *how = _INDEX_READERS[agent]
     if kind == "rows":  # taken as 1 MB each, which only decides how they are read
         with contextlib.closing(_open_db(where())) as conn:
             return {str(sid): (repr(stamp), None, 1 << 20) for sid, *stamp in conn.execute(how[0])}
-    files = where() if kind == "lines" else _stat_files(where())
+    files = _stat_files([Path(path)]) if path else where() if kind == "lines" else _stat_files(where())
     outside = _INDEX_OUTSIDE.get(agent, lambda path: "")
     return {path: (f"{mtime} {size} {outside(path)}", mtime, size) for mtime, path, size in files}
 
@@ -2162,6 +2165,8 @@ class _Index:
             changed = []
             for key, (stamp, mtime, size) in found.items():
                 id, *read, old_stamp = known[agent].get(key) or (next(new_id), 0, 0, b"", None)
+                if old_stamp and stamp != old_stamp and mtime is not None:  # another search may have read it since it was listed
+                    stamp, mtime, size = _index_sources(agent, key).get(key, (stamp, mtime, size))
                 held = present.get(f"{id}.txt", 0)
                 if stamp != old_stamp or held != read[0]:
                     changed.append((mtime, key, size, stamp, id, read if held >= read[0] else (0, 0, b"")))
@@ -2182,15 +2187,21 @@ class _Index:
             if result is None:
                 continue  # unreadable now, such as a file being written; the next search tries again
             project, sid, size, read_to, tail, replaces, rows = result
+            id, agent, root, key, stamp = names
+            if read_to:  # if it grew before it was read, and that was read too, it has not changed for the next search
+                now = _index_sources(agent, key).get(key)
+                if now and now[2] == read_to:
+                    stamp, mtime, _ = now
             if replaces:
-                self._db.execute("DELETE FROM messages WHERE session = ?", names[:1])
-            self._db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", ((names[0], *row) for row in rows))
+                self._db.execute("DELETE FROM messages WHERE session = ?", (id,))
+            self._db.executemany("INSERT INTO messages VALUES (?, ?, ?, ?, ?)", ((id, *row) for row in rows))
             if mtime is None:
                 mtime = max((row[1] for row in rows if row[1]), default=0)
             self._db.execute(
-                "REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*names, mtime, project, sid, size, read_to, tail),
+                "REPLACE INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (id, agent, root, key, stamp, mtime, project, sid, size, read_to, tail),
             )
-            sizes[names[0]] = size
+            sizes[id] = size
         for name in present.keys() - {f"{id}.txt" for id, size in sizes.items() if size}:  # or left by an interrupted run
             os.unlink(self._text / name)
 

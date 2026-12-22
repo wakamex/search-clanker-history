@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_cli  # noqa: E402
@@ -138,6 +139,34 @@ class IndexTests(unittest.TestCase):
         self.assertEqual(cli._unread(str(path), grown, size, tail), grown - size)
         path.write_text(path.read_text().replace("needle", "noodle"))
         self.assertEqual(cli._unread(str(path), grown, size, tail), grown)
+
+    def test_a_session_that_grows_during_a_search_is_not_read_again_by_the_next(self):
+        """An agent's own session does grow then, since the search is one of its commands."""
+        listing = cli._index_sources
+
+        def list_and_grow(agent, path=None):
+            found = listing(agent, path)
+            if not path:
+                self.session("a", "needle two", mode="a")
+            return found
+
+        def reads(sources):
+            """How many sessions a search reads that lists them this way."""
+            with mock.patch.object(cli, "_index_sources", sources), mock.patch.object(cli, "_read_lines_from", wraps=cli._read_lines_from) as read:
+                cli._Index(["claude"])
+            return read.call_count
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "CLAUDE_", "CODEX_"))}
+        with mock.patch.dict(os.environ, {**env, "HOME": str(self.home)}, clear=True):
+            self.session("a", "needle one")
+            self.assertEqual(reads(list_and_grow), 1)
+            self.assertEqual(reads(listing), 0)
+            early = listing("claude")
+            self.session("a", "needle three", mode="a")
+            self.assertEqual(reads(listing), 1)
+            self.assertEqual(reads(lambda agent, path=None: listing(agent, path) if path else early), 0)  # the index is newer than its listing
+            hits = cli._Index(["claude"]).hits(["claude"], "needle", None, None)
+            self.assertEqual([hit.text for hit in hits], ["needle one", "needle two", "needle three"])
 
     def test_text_edited_out_of_a_session_leaves_the_index(self):
         self.turn_on()
