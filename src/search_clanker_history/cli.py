@@ -14,9 +14,9 @@ Usage:
 
 import argparse
 import concurrent.futures
+import contextlib
 import functools
 import glob
-import heapq
 import hashlib
 import itertools
 import json
@@ -28,6 +28,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -301,11 +302,64 @@ def _classify_claude(obj):
     return None
 
 
-def _compile_ci(pattern):
+def _valid_regex(pattern):
+    """The pattern, or its text escaped when it is not a regex, so that an unbalanced bracket is searched as text."""
     try:
-        return re.compile(pattern, re.IGNORECASE)
+        re.compile(pattern)
+        return pattern
     except re.error:
-        return re.compile(re.escape(pattern), re.IGNORECASE)
+        return re.escape(pattern)
+
+
+def _compile_ci(pattern, flags=0):
+    return re.compile(_valid_regex(pattern), re.IGNORECASE | flags)
+
+
+@functools.lru_cache(maxsize=None)
+def _message_regex(pattern):
+    """The pattern as every search applies it to a message's text: ignoring case, with `.` also matching line breaks."""
+    return _compile_ci(pattern, re.DOTALL)
+
+
+# The parts of a pattern that stand for one character or for a position: an escape, a character class, a quote,
+# an anchor, or a dot (but not .* or .+, which match an escaped character as it is).
+_PATTERN_ELEMENTS = re.compile(r'\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\.(?![*+])|["^$]', re.DOTALL)
+
+
+def _json_form(element):
+    """What a pattern element becomes in raw JSON, which writes a message's quotes, backslashes and line breaks as escapes.
+
+    The result matches wherever the element can match the message, so a scan of raw lines finds every line whose
+    text can match, and the text is checked afterwards. Positions go: a message starts and ends inside its line,
+    and the n of an escaped line break touches the word after it.
+    """
+    if element in (r"\b", r"\B", r"\A", r"\Z", "^", "$"):
+        return ""
+    if element == r"\n":
+        return r"\\n"  # rg refuses a pattern with a real line break
+    try:
+        escaped = any(re.fullmatch(element, char, re.DOTALL) for char in '"\\\n\r\t')
+    except re.error:  # part of a longer escape, such as \x22 or a group reference
+        return element
+    return rf"(?:{element}|\\[!-~])" if escaped else element
+
+
+def _rewrite_pattern(pattern, form):
+    """The pattern as a valid regex, with form(element) in place of each of its _PATTERN_ELEMENTS."""
+    pattern = _valid_regex(pattern)
+    if "(?!" in pattern or "(?<!" in pattern:
+        return pattern  # loosening what must not match would lose matches
+    rewritten = _PATTERN_ELEMENTS.sub(lambda m: form(m[0]), pattern)
+    try:
+        re.compile(rewritten)
+        return rewritten
+    except re.error:
+        return pattern
+
+
+def _json_pattern(pattern):
+    """A regex that matches a raw JSON line wherever the pattern can match the message in it."""
+    return _rewrite_pattern(pattern, _json_form)
 
 
 def highlight_pattern(text, regex):
@@ -384,32 +438,70 @@ def _parse_iso_ts(ts):
         return None
 
 
-def _list_files(roots, since=None, name=None):
-    """Return (mtime, path) for session JSONL files, oldest first, excluding subagents/.
+def _list_files(roots, since=None, suffix=".jsonl"):
+    """[(mtime, path, size)] of the session files under the roots, oldest first, leaving out subagents/ folders.
 
-    `name` keeps only files with that name, for harnesses that write several JSONL files per session.
-
-    If `since` (aware UTC datetime) is given, skip files whose mtime predates it:
-    every line in such files was written before `since`, so none can match.
+    With `since` (aware UTC datetime), files last modified before it are left out: every line in them is older.
     """
-    since_ts = since.timestamp() if since else None
-    files = []
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
-            # Prune subagents directories
-            dirnames[:] = [d for d in dirnames if d != "subagents"]
-            for fname in filenames:
-                if not fname.endswith(".jsonl") or (name and fname != name):
-                    continue
-                fpath = os.path.join(dirpath, fname)
-                try:
-                    mtime = os.path.getmtime(fpath)
-                except OSError:
-                    continue
-                if since_ts is None or mtime >= since_ts:
-                    files.append((mtime, fpath))
-    files.sort()
-    return files
+    since_ts = since.timestamp() if since else float("-inf")
+    files, folders = [], [str(root) for root in roots]
+    while folders:
+        try:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name != "subagents":
+                            folders.append(entry.path)
+                    elif entry.name.endswith(suffix):
+                        files.append(entry)
+        except OSError:
+            continue
+    return _stat_files(files, since_ts)
+
+
+def _stat_files(files, since_ts=float("-inf")):
+    """[(mtime, path, size)], oldest first, for directory entries or Paths; one that has just been removed is left out."""
+    found = []
+    for f in files:
+        try:
+            stat = f.stat()
+        except OSError:
+            continue
+        if stat.st_mtime >= since_ts:
+            found.append((stat.st_mtime, os.fspath(f), stat.st_size))
+    return sorted(found)
+
+
+@contextlib.contextmanager
+def _open_session(path):
+    """A session file's bytes as a stream, decompressed for .zst and .zstd files."""
+    path = os.fspath(path)
+    if not path.endswith((".zst", ".zstd")):
+        with open(path, "rb") as f:
+            yield f
+        return
+    try:
+        from compression import zstd  # Python 3.14
+    except ImportError:
+        if not shutil.which("zstd"):
+            raise OSError("reading Zstandard-compressed sessions needs Python 3.14 or the zstd command")
+        cmd = ["zstd", "-dcq", "--", path]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=1 << 20) as proc:
+            yield proc.stdout  # a reader that stops early closes the pipe, which ends zstd
+        return
+    with zstd.open(path, "rb") as f:
+        yield f
+
+
+@contextlib.contextmanager
+def _file_buffer(path):
+    """A session file's bytes in one searchable buffer: mapped, or decompressed into memory."""
+    with _open_session(path) as f:
+        if path.endswith((".zst", ".zstd")) or not os.path.getsize(path):
+            yield f.read()
+        else:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                yield mapped
 
 
 def _mmap_extract_lines(mm, size, match_positions):
@@ -436,7 +528,7 @@ def _hyperscan_db(pattern_str):
     try:
         db.compile(
             expressions=[pattern_str.encode("utf-8", errors="replace")],
-            flags=[hs.HS_FLAG_CASELESS | hs.HS_FLAG_SOM_LEFTMOST],
+            flags=[hs.HS_FLAG_CASELESS | hs.HS_FLAG_SOM_LEFTMOST | hs.HS_FLAG_MULTILINE],
         )
     except hs.error:
         return None  # for example a lookahead, which hyperscan does not support
@@ -444,7 +536,7 @@ def _hyperscan_db(pattern_str):
 
 
 def _search_file_hs(args):
-    """Search a single file using hyperscan + mmap. Runs in a worker process."""
+    """Search a single file using hyperscan. Runs in a worker process."""
     fpath, pattern_str = args
     db = _hyperscan_db(pattern_str)
 
@@ -453,50 +545,30 @@ def _search_file_hs(args):
     def on_match(id, start, end, flags, context):
         positions.append((start, end))
 
-    matches = []
     try:
-        with open(fpath, "rb") as f:
-            size = f.seek(0, 2)
-            if size == 0:
-                return matches
-            f.seek(0)
-            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                db.scan(bytes(mm), match_event_handler=on_match)
-                for offset, line in _mmap_extract_lines(mm, size, positions):
-                    matches.append((fpath, offset, line))
+        with _file_buffer(fpath) as buffer:
+            db.scan(bytes(buffer), match_event_handler=on_match)
+            return [(fpath, *line) for line in _mmap_extract_lines(buffer, len(buffer), positions)]
     except OSError:
-        pass
-    return matches
+        return []
 
 
 def _search_file_re(args):
-    """Search a single file using mmap + re. Runs in a worker process."""
+    """Search a single file using re. Runs in a worker process."""
     fpath, pattern_str = args
+    regex_b = re.compile(pattern_str.encode("utf-8", errors="replace"), re.IGNORECASE | re.MULTILINE)
     try:
-        regex_b = re.compile(pattern_str.encode("utf-8", errors="replace"), re.IGNORECASE)
-    except re.error:
-        regex_b = re.compile(re.escape(pattern_str).encode("utf-8", errors="replace"), re.IGNORECASE)
-
-    matches = []
-    try:
-        with open(fpath, "rb") as f:
-            size = f.seek(0, 2)
-            if size == 0:
-                return matches
-            f.seek(0)
-            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                positions, pos = [], 0
-                while (m := regex_b.search(mm, pos)) is not None:
-                    positions.append((m.start(), m.end()))
-                    line_end = mm.find(b"\n", m.end())
-                    if line_end == -1:
-                        break
-                    pos = line_end + 1  # one match per line is enough to keep it
-                for offset, line in _mmap_extract_lines(mm, size, positions):
-                    matches.append((fpath, offset, line))
+        with _file_buffer(fpath) as buffer:
+            positions, pos = [], 0
+            while (m := regex_b.search(buffer, pos)) is not None:
+                positions.append((m.start(), m.end()))
+                line_end = buffer.find(b"\n", m.end())
+                if line_end == -1:
+                    break
+                pos = line_end + 1  # one match per line is enough to keep it
+            return [(fpath, *line) for line in _mmap_extract_lines(buffer, len(buffer), positions)]
     except OSError:
-        pass
-    return matches
+        return []
 
 
 def _has_hyperscan():
@@ -509,10 +581,6 @@ def _has_hyperscan():
 
 def _scan_python(pattern, paths):
     """Python fallback: hyperscan if installed and it accepts the pattern, else mmap+re. Both multiprocessed."""
-    try:
-        re.compile(pattern)
-    except re.error:
-        pattern = re.escape(pattern)  # searched as text, as the re scanner does
     use_hs = _hyperscan_db(pattern) is not None
     worker_fn = _search_file_hs if use_hs else _search_file_re
     if not _has_hyperscan():
@@ -564,12 +632,10 @@ def _scan_rg(pattern, paths, keep=None, line_prefix=None):
     further lines before any other work.
     """
     cmd = [_find_rg(), "--no-heading", "-H", "-b", "-i"]
-    try:
-        re.compile(pattern)
-        if line_prefix:
-            pattern = f"{line_prefix}.*(?:{pattern})"
-    except re.error:
-        cmd.append("-F")
+    if any(path.endswith(".zst") for path in paths):
+        cmd.append("-z")  # rg decompresses with the zstd command
+    if line_prefix:
+        pattern = f"{line_prefix}.*(?:{pattern})"
     cmd += ["-e", pattern, "--", *paths]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     found = False
@@ -590,14 +656,19 @@ def _scan_rg(pattern, paths, keep=None, line_prefix=None):
 
 
 def _scan(pattern, paths, keep=None, line_prefix=None):
-    """Yield (path, line_offset, line_bytes) for matching lines. Prefers rg, then hyperscan, then mmap+re."""
+    """Yield (path, line_offset, line_bytes) for lines matching a valid regex. Prefers rg, then hyperscan, then mmap+re."""
+    unread = paths
     if _find_rg():
+        zstd = shutil.which("zstd")  # rg reads .zst files through this command
+        by_rg = [path for path in paths if zstd or not path.endswith(".zst")]
         try:
-            yield from _scan_rg(pattern, paths, keep, line_prefix)
-            return
+            if by_rg:
+                yield from _scan_rg(pattern, by_rg, keep, line_prefix)
+            unread = [path for path in paths if not zstd and path.endswith(".zst")]
         except (OSError, _RgRejectedPattern):
             pass
-    yield from _scan_python(pattern, paths)
+    if unread:
+        yield from _scan_python(pattern, unread)
 
 
 # --- Codex rollout files --------------------------------------------------
@@ -647,6 +718,7 @@ def classify_codex_line(obj):
 
 
 _codex_cwd_cache = {}
+_CODEX_CWD_RE = re.compile(rb'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
 def _codex_session_info(filepath):
@@ -655,13 +727,26 @@ def _codex_session_info(filepath):
     if project is None:
         project = ""
         try:
-            with open(filepath, "r", errors="replace") as f:
+            with _open_session(filepath) as f:
                 meta = json.loads(f.readline())
             project = (meta.get("payload", {}).get("cwd") or "").replace("/", "-")
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
         _codex_cwd_cache[filepath] = project
-    return project, Path(filepath).stem[-36:]
+    return project, Path(filepath.removesuffix(".zst")).stem[-36:]
+
+
+def _read_codex_projects(paths):
+    """Read the projects of many compressed rollouts at once: one rg run takes a tenth of the time of one zstd per file."""
+    paths = [path for path in paths if path.endswith(".zst") and path not in _codex_cwd_cache]
+    if not (paths and _find_rg() and shutil.which("zstd")):
+        return
+    cmd = [_find_rg(), "-z", "-m1", "-o", "--no-heading", "-H", "--no-messages", "-e", _CODEX_CWD_RE.pattern.decode(), "--"]
+    for i in range(0, len(paths), 1000):  # stay under the argument length limit
+        for line in subprocess.run(cmd + paths[i:i + 1000], capture_output=True).stdout.splitlines():
+            path, _, member = line.partition(b".jsonl.zst:")
+            if found := _CODEX_CWD_RE.match(member):
+                _codex_cwd_cache[os.fsdecode(path) + ".jsonl.zst"] = json.loads(found[1]).replace("/", "-")
 
 
 # --- Hits -------------------------------------------------------------------
@@ -726,11 +811,7 @@ def _context_entries(lines, n, classify, keep, extra, backward=False):
     for raw in itertools.islice(lines, _CONTEXT_SCAN_LINES):
         if not keep(raw, extra):
             continue
-        try:
-            info = classify(json.loads(raw))
-        except json.JSONDecodeError:
-            continue
-        entries = info if isinstance(info, list) else [info] if info else []
+        entries = [entry[1:] for entry in _line_messages(raw, classify)[1]]
         for entry in reversed(entries) if backward else entries:
             if _visible(entry[0], extra):
                 found.append(entry)
@@ -739,14 +820,36 @@ def _context_entries(lines, n, classify, keep, extra, backward=False):
     return found
 
 
+@functools.lru_cache(maxsize=2)
+def _unpacked(path):
+    """A temporary file with a compressed session's content, for reading around an offset."""
+    f = tempfile.TemporaryFile()
+    with _open_session(path) as packed:
+        shutil.copyfileobj(packed, f, 1 << 20)
+    return f
+
+
 def _jsonl_context(filepath, offset, before, after, classify, keep, extra):
     try:
-        with open(filepath, "rb") as f:
+        with contextlib.nullcontext(_unpacked(filepath)) if filepath.endswith(".zst") else open(filepath, "rb") as f:
             earlier = _context_entries(_lines_before(f, offset), before, classify, keep, extra, backward=True)
             later = _context_entries(_lines_after(f, offset), after, classify, keep, extra)
     except OSError:
         return [], []
     return earlier[::-1], later
+
+
+def _line_messages(line, classify):
+    """(the parsed line, [(dt, type, role, text)]): one line can hold several messages, such as an agy reply with its thinking."""
+    try:
+        obj = json.loads(line)
+        info = classify(obj)
+    except (ValueError, TypeError, AttributeError):
+        return {}, []
+    if not info:
+        return obj, []
+    dt = _parse_iso_ts(obj.get("timestamp") or obj.get("created_at") or "")
+    return obj, [(dt, *entry) for entry in (info if isinstance(info, list) else [info])]
 
 
 # Cheap byte-level checks that drop lines classify would discard as tool traffic, so the
@@ -785,137 +888,149 @@ def _keep_codex(line, extra):
     return _has_any(line, _MESSAGE) or ("thinking" in extra and _has_any(line, _REASONING))
 
 
-# Files per rg run. A plain search starts small so its first results print soon, then doubles up to
-# the largest batch, since each run costs a start-up; -n stays small to stop reading early.
-_BATCH_FILES_FIRST, _BATCH_FILES_LARGEST = 256, 1024
-_BATCH_FILES_NEWEST_FIRST = 32
+# Bytes of history per scan, counting a compressed file as what it unpacks to. A plain search starts small so its
+# first results print soon, then doubles, since each scan costs a start-up; the largest bounds the memory that
+# matching lines take. A search for the newest matches starts smaller still, to stop early.
+_BATCH_FIRST, _BATCH_LARGEST = 512 << 20, 2 << 30
+_BATCH_NEWEST_FIRST = 64 << 20
+_BATCH_FILES = 4096  # paths passed to one rg run
+_ZST_RATIO = 4
+
+
+def _scan_hits(files, pattern, read, newest_first, keep=None, line_prefix=None):
+    """Hits from files that hold one record per line: file by file in the order given, or the newest message first.
+
+    files is [(mtime, path, size)], oldest first, and read(path, offset, line) gives the hits on a matching line.
+    """
+    files = files[::-1] if newest_first else files
+
+    def batches():
+        limit, i = _BATCH_NEWEST_FIRST if newest_first else _BATCH_FIRST, 0
+        while i < len(files):
+            rank, taken = {}, 0
+            while i < len(files) and len(rank) < _BATCH_FILES and taken < limit:
+                _, path, size = files[i]
+                rank[path] = len(rank)
+                taken += size * (_ZST_RATIO if path.endswith(".zst") else 1)
+                i += 1
+            limit = min(limit * 2, _BATCH_LARGEST)
+            lines = sorted((rank[path], offset, path, line) for path, offset, line in _scan(pattern, list(rank), keep, line_prefix))
+            yield (hit for _, offset, path, line in lines for hit in read(path, offset, line)), files[i][0] if i < len(files) else None
+
+    if newest_first:
+        yield from _newest_first(batches())
+    else:
+        for hits, _ in batches():
+            yield from hits
+
+
+def _newest_first(batches):
+    """The hits of files read newest first, ordered by message time, newest first.
+
+    batches gives (hits, mtime of the newest file not yet read, or None). A recently modified file can hold old
+    messages, so a hit waits until every unread file was last modified before it.
+    """
+    waiting = []
+    for hits, unread in batches:
+        waiting = sorted([*waiting, *hits], key=_hit_time)
+        while waiting and (unread is None or _hit_time(waiting[-1]).timestamp() >= unread):
+            yield waiting.pop()
+
+
+def _hit_time(hit):
+    return hit.dt or _EPOCH
+
+
+def _tool_inputs(obj):
+    """The full inputs of the tool calls in one parsed Claude, Codex or agy line; the messages made from them shorten them."""
+    blocks, payload = (obj.get("message") or {}).get("content"), obj.get("payload") or {}
+    inputs = [b.get("input") for b in blocks if isinstance(b, dict)] if isinstance(blocks, list) else []
+    try:
+        inputs.append(json.loads(payload.get("arguments") or "null"))  # Codex keeps these as JSON text
+    except (TypeError, ValueError):
+        inputs.append(payload.get("arguments"))
+    return [*inputs, payload.get("input"), *(c.get("args") for c in obj.get("tool_calls") or [] if isinstance(c, dict))]
+
+
+def _strings(value):
+    """Every string inside a parsed JSON value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _strings(item)
 
 
 def _jsonl_hits(
-    source, roots, pattern, since, classify, session_info, project_filter, keep, newest_first, extra,
-    line_prefix=None, session=None, file_name=None, session_glob=None, files_by_glob=False,
+    source, files, pattern, classify, session_info, project_filter, keep, newest_first, extra, line_prefix=None, session=None,
 ):
-    """Yield hits oldest file first (lines ascending), or newest first with lines descending.
-
-    Files are scanned in batches so a caller that stops early skips the older files. `session_glob` is
-    a glob pattern relative to each root with {} for the session id: with a session it finds that
-    session's files without listing the whole history, and with `files_by_glob` it lists every
-    session's file without walking each session's folders.
-    """
-    if session_glob and (session or files_by_glob):
-        since_ts = since.timestamp() if since else None
-        sid = glob.escape(session.lower()) + "*" if session else "*"
-        files = []
-        for root in roots:
-            for path in root.glob(session_glob.format(sid)):
-                mtime = path.stat().st_mtime
-                if since_ts is None or mtime >= since_ts:
-                    files.append((mtime, str(path)))
-        files.sort()
-    else:
-        files = _list_files(roots, since, file_name)
-    regex = _compile_ci(pattern)
+    """Hits from JSON Lines session files, given as [(mtime, path, size)], oldest first."""
     if project_filter:
         files = [f for f in files if project_filter(session_info(f[1])[0])]
     if session:
         files = [f for f in files if _in_session(session_info(f[1])[1], session)]
-    if newest_first:
-        files.reverse()
-    size, i = (_BATCH_FILES_NEWEST_FIRST if newest_first else _BATCH_FILES_FIRST), 0
-    while i < len(files):
-        rank = {path: n for n, (_, path) in enumerate(files[i:i + size])}
-        i += size
-        if not newest_first:
-            size = min(size * 2, _BATCH_FILES_LARGEST)
-        found = {}
-        prefix = None if "tool" in extra else line_prefix(extra) if callable(line_prefix) else line_prefix
-        for path, offset, line in _scan(pattern, list(rank), lambda raw: keep(raw, extra), prefix):
-            if (path, offset) not in found and keep(line, extra):
-                found[(path, offset)] = line
-        order = sorted(found, key=lambda k: (rank[k[0]], -k[1] if newest_first else k[1]))
-        for path, offset in order:
-            try:
-                obj = json.loads(found[(path, offset)])
-            except json.JSONDecodeError:
-                continue
-            info = classify(obj)
-            if info is None:
-                continue
-            # A line may hold several messages, such as an agy reply with its thinking; keep those that match.
-            entries = [e for e in info if regex.search(e[2])] if isinstance(info, list) else [info]
-            project, session = session_info(path)
-            dt = _parse_iso_ts(obj.get("timestamp") or obj.get("created_at") or "")
-            for kind, role, text in entries:
+    regex = _message_regex(pattern)
+
+    def read(path, offset, line):
+        if not keep(line, extra):
+            return
+        obj, messages = _line_messages(line, classify)
+        in_tool_input = "tool" in extra and any(regex.search(s) for s in _strings(_tool_inputs(obj)))
+        for dt, kind, role, text in messages:
+            if regex.search(text) or (in_tool_input and (kind == "tool" or len(messages) == 1)):
                 yield Hit(
-                    source, project, session, dt, kind, role, text,
-                    lambda b, a, x, f=path, o=offset: _jsonl_context(f, o, b, a, classify, keep, x),
+                    source, *session_info(path), dt, kind, role, text,
+                    lambda b, a, x: _jsonl_context(path, offset, b, a, classify, keep, x),
                 )
+
+    yield from _scan_hits(
+        files, _json_pattern(pattern), read, newest_first, lambda raw: keep(raw, extra),
+        None if "tool" in extra else line_prefix,
+    )
+
+
+def _claude_files(since=None, session=None):
+    if session:  # find its file by name instead of listing the whole history
+        return _stat_files(
+            (path for root in _claude_roots() for path in root.glob(f"*/{glob.escape(session.lower())}*.jsonl")),
+            since.timestamp() if since else float("-inf"),
+        )
+    return _list_files(_claude_roots(), since)
 
 
 def claude_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _jsonl_hits(
-        "claude", _claude_roots(), pattern, since, classify_line, parse_session_info,
-        project_filter, _keep_claude, newest_first, extra, session=session, session_glob="*/{}.jsonl",
+        "claude", _claude_files(since, session), pattern, classify_line, parse_session_info,
+        project_filter, _keep_claude, newest_first, extra, session=session,
     )
+
+
+def _codex_files(since=None):
+    """The rollouts. Codex compresses one untouched for 7 days to .jsonl.zst with the same records, and writes a
+    plain .jsonl again when its session resumes, so a compressed file with a plain twin is left out."""
+    files = _list_files(_codex_roots(), since, (".jsonl", ".jsonl.zst"))
+    plain = {path for _, path, _ in files if path.endswith(".jsonl")}
+    return _unpackable("codex", [f for f in files if f[1] in plain or f[1].removesuffix(".zst") not in plain])
+
+
+def _unpackable(source, files):
+    """The [(mtime, path, size)] files without the compressed ones, and a warning, where nothing here can decompress them."""
+    if shutil.which("zstd") or sys.version_info >= (3, 14):
+        return files
+    readable = [f for f in files if not f[1].endswith((".zst", ".zstd"))]
+    if len(readable) < len(files):
+        _warn(f"{len(files) - len(readable):,} compressed {SOURCES[source][2]} sessions were not searched; install the zstd command to read them")
+    return readable
 
 
 def codex_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
-    plain = _jsonl_hits(
-        "codex", _codex_roots(), pattern, since, classify_codex_line, _codex_session_info,
-        project_filter, _keep_codex, newest_first, extra,
-        line_prefix=lambda extra: _CODEX_MESSAGE_OR_REASONING_PREFIX if "thinking" in extra else _CODEX_MESSAGE_PREFIX,
-        session=session,
+    files = _codex_files(since)
+    if project_filter:
+        _read_codex_projects([path for _, path, _ in files])
+    yield from _jsonl_hits(
+        "codex", files, pattern, classify_codex_line, _codex_session_info, project_filter, _keep_codex, newest_first, extra,
+        line_prefix=_CODEX_MESSAGE_OR_REASONING_PREFIX if "thinking" in extra else _CODEX_MESSAGE_PREFIX, session=session,
     )
-    # Codex compresses cold rollouts to .jsonl.zst with the same records, and writes a plain .jsonl
-    # again when a session resumes, so a compressed file with a plain twin is skipped.
-    compressed = [
-        path for root in _codex_roots() for path in root.rglob("rollout-*.jsonl.zst")
-        if not path.with_suffix("").exists()
-    ]
-    packed = _session_file_hits(
-        "codex", compressed, pattern, project_filter, since, newest_first, session,
-        _codex_zst_project, _codex_zst_load, zipped=True, session_of=lambda p: p.name.removesuffix(".jsonl.zst")[-36:],
-    )
-    yield from heapq.merge(plain, packed, key=lambda h: h.dt or _EPOCH, reverse=newest_first)
-
-
-_codex_zst_cwd = {}
-
-
-def _codex_zst_project(path):
-    """The session's working directory, from the first record, decompressing only as far as needed."""
-    if path not in _codex_zst_cwd:
-        cwd = ""
-        try:
-            if shutil.which("zstd"):
-                with subprocess.Popen(["zstd", "-dcq", "--", str(path)], stdout=subprocess.PIPE) as proc:
-                    first = proc.stdout.readline()
-                    proc.kill()
-            else:
-                first = _zstd_decompress(path).split(b"\n", 1)[0]
-            cwd = (json.loads(first).get("payload") or {}).get("cwd") or ""
-        except (OSError, ValueError, AttributeError):
-            pass
-        _codex_zst_cwd[path] = cwd.replace("/", "-")
-    return _codex_zst_cwd[path]
-
-
-def _codex_zst_load(path):
-    entries, sid = [], path.name.removesuffix(".jsonl.zst")[-36:]
-    for line in _zstd_decompress(path).decode("utf-8", "replace").splitlines():
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if obj.get("type") == "session_meta":
-            _codex_zst_cwd[path] = ((obj.get("payload") or {}).get("cwd") or "").replace("/", "-")
-            continue
-        info = classify_codex_line(obj)
-        if info:
-            entries.append((_parse_iso_ts(obj.get("timestamp") or ""), *info))
-    return sid, entries
 
 
 # --- Chat log files ----------------------------------------------------------
@@ -988,7 +1103,7 @@ def _open_db(path):
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     conn.create_function(
         "regexp", 2,
-        lambda pat, val: bool(val) and _compile_ci(pat).search(val) is not None,
+        lambda pat, val: bool(val) and _mentions(pat)(val),
         deterministic=True,
     )
     return conn
@@ -1009,7 +1124,7 @@ def _db_hits(source, db_path, pattern, project_filter, candidate_sql, load_sessi
     except sqlite3.Error as e:
         print(f"warning: cannot read {source} history at {db_path}: {e}", file=sys.stderr)
         return
-    regex = _compile_ci(pattern)
+    regex = _message_regex(pattern)
     hits = []
     with conn:
         for sid in sessions:
@@ -1158,12 +1273,18 @@ def _ascii_literal(pattern):
 
 @functools.lru_cache(maxsize=None)
 def _mentions(pattern):
-    """A cheap check of a file's raw bytes that is true wherever the pattern can match."""
-    regex = _compile_ci(pattern)
-    if (literal := _ascii_literal(pattern)) is not None:
-        literal = literal.lower().encode()
-        return lambda raw: literal in raw.lower()  # several times faster than a case-insensitive regex
-    return lambda raw: regex.search(raw.decode("utf-8", "ignore")) is not None
+    """A cheap check of raw history, as bytes or text, that is true wherever the pattern can match a message in it."""
+    raw_pattern = _json_pattern(pattern)
+    if (literal := _ascii_literal(raw_pattern)) is not None:  # several times faster than a case-insensitive regex
+        as_text, as_bytes = literal.lower(), literal.lower().encode()
+        return lambda raw: (as_text if isinstance(raw, str) else as_bytes) in raw.lower()
+    regexes = [_message_regex(p) for p in dict.fromkeys((raw_pattern, pattern))]  # the pattern itself for plain-text columns
+
+    def check(raw):
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", "ignore")
+        return any(regex.search(text) for regex in regexes)
+
+    return check
 
 
 @functools.lru_cache(maxsize=None)
@@ -1253,15 +1374,11 @@ def _files_mentioning(pattern, paths, zipped=False):
     """
     rg = _find_rg()
     if rg and paths and (not zipped or shutil.which("zstd")):  # rg -z decompresses with the zstd command
-        try:
-            re.compile(pattern)
-            flags = ["-z"] if zipped else []
-        except re.error:
-            flags = ["-F", "-z"] if zipped else ["-F"]
         found = set()
         for i in range(0, len(paths), 1000):  # stay under the argument length limit
             out = subprocess.run(
-                [rg, "-l", "-i", "--no-messages", *flags, "-e", pattern, "--", *map(str, paths[i:i + 1000])],
+                [rg, "-l", "-i", "--no-messages", *(["-z"] if zipped else []), "-e", _json_pattern(pattern), "--",
+                 *map(str, paths[i:i + 1000])],
                 capture_output=True,
             )
             if out.returncode == 2 and not out.stdout:
@@ -1282,15 +1399,18 @@ def _files_mentioning(pattern, paths, zipped=False):
     return found
 
 
+def _gemini_files():
+    return [p for p in (_gemini_dir() / "tmp").glob("*/chats/*.json*") if p.suffix in (".json", ".jsonl")]
+
+
 def _gemini_load(path):
     sid, messages = _gemini_chat(path.read_text(encoding="utf-8", errors="replace"), path.suffix == ".jsonl")
     return (sid if isinstance(sid, str) and sid else path.stem), _gemini_entries(messages)
 
 
 def gemini_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
-    paths = [p for p in (_gemini_dir() / "tmp").glob("*/chats/*.json*") if p.suffix in (".json", ".jsonl")]
     yield from _session_file_hits(
-        "gemini", paths, pattern, project_filter, since, newest_first, session, _gemini_project, _gemini_load,
+        "gemini", _gemini_files(), pattern, project_filter, since, newest_first, session, _gemini_project, _gemini_load,
         session_of=lambda p: p.stem.rsplit("-", 1)[-1],  # session-<time>-<first 8 characters of the id>
     )
 
@@ -1309,22 +1429,16 @@ def _session_file_hits(
     pattern)` replaces that check, for files whose raw bytes split a message. `session_of(path)` gives
     the session id a path names, or a prefix of it, so other sessions' files are never read.
     """
-    since_ts = since.timestamp() if since else None
     if session and session_of:
         wanted = session.lower()
         paths = [p for p in paths if (sid := session_of(p).lower()).startswith(wanted) or wanted.startswith(sid)]
-    files = []
-    for path in paths:
-        try:
-            mtime = path.stat().st_mtime
-        except OSError:
-            continue
-        if since_ts is None or mtime >= since_ts:
-            files.append((mtime, path))
-    files.sort(reverse=newest_first)
+    files = _unpackable(source, _stat_files(paths, since.timestamp() if since else float("-inf")))
+    files = [(mtime, Path(path)) for mtime, path, _ in files]
+    if newest_first:
+        files.reverse()
     if project_filter:
         files = [f for f in files if project_filter(project_of(f[1]))]
-    regex = _compile_ci(pattern)
+    regex = _message_regex(pattern)
     if callable(prefilter):
         # Threads, since a prefilter that runs inside SQLite releases the interpreter lock.
         with concurrent.futures.ThreadPoolExecutor(16) as pool:
@@ -1332,17 +1446,21 @@ def _session_file_hits(
             candidates = {p for p, found in checked if found}
     else:
         candidates = _files_mentioning(pattern, [p for _, p in files], zipped)
-    for _, path in files:
-        if path not in candidates:
-            continue
+    files = [f for f in files if f[1] in candidates]
+
+    def hits_in(path):
         try:
             sid, entries = load(path)
         except (OSError, ValueError, AttributeError, sqlite3.Error):
-            continue
-        if not _in_session(sid, session):
-            continue
-        hits = list(_entry_hits(source, project_of(path), sid, entries, regex))
-        yield from reversed(hits) if newest_first else hits
+            return []
+        return _entry_hits(source, project_of(path), sid, entries, regex) if _in_session(sid, session) else []
+
+    if newest_first:
+        unread = [mtime for mtime, _ in files[1:]] + [None]
+        yield from _newest_first((hits_in(path), mtime) for (_, path), mtime in zip(files, unread))
+    else:
+        for _, path in files:
+            yield from hits_in(path)
 
 
 # --- Grok Build ----------------------------------------------------------------
@@ -1353,6 +1471,10 @@ def _session_file_hits(
 
 def _grok_project(path):
     return urllib.parse.unquote(path.parent.parent.name).replace("/", "-")
+
+
+def _grok_files():
+    return list((_grok_dir() / "sessions").glob("*/*/chat_history.jsonl"))
 
 
 def _grok_load(path):
@@ -1391,7 +1513,7 @@ def _grok_load(path):
 
 def grok_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
-        "grok", list((_grok_dir() / "sessions").glob("*/*/chat_history.jsonl")), pattern, project_filter,
+        "grok", _grok_files(), pattern, project_filter,
         since, newest_first, session, _grok_project, _grok_load, session_of=lambda p: p.parent.name,
     )
 
@@ -1403,16 +1525,6 @@ def grok_hits(pattern, project_filter, since, newest_first=False, extra=frozense
 # hold the conversation; assistant/chunk events are the raw stream the assembled messages came from.
 
 
-def _zstd_decompress(path):
-    try:
-        from compression import zstd  # Python 3.14
-    except ImportError:
-        if not shutil.which("zstd"):
-            raise OSError("reading Zstandard-compressed sessions needs Python 3.14 or the zstd command")
-        return subprocess.run(["zstd", "-dc", "--", str(path)], capture_output=True, check=True).stdout
-    return zstd.decompress(path.read_bytes())
-
-
 def _dsh_project(path):
     # The directory is the working directory with / replaced by -, padded with - on both sides.
     return "-" + path.parent.parent.name.strip("-")
@@ -1422,11 +1534,13 @@ def _dsh_blocks(message, kind):
     return [b for b in message.get("content") or [] if isinstance(b, dict) and b.get("type") == kind]
 
 
+def _dsh_files():
+    return list((_dsh_dir() / "sessions").glob("*/session-*/session.v*.jsonl.zstd"))
+
+
 def _dsh_load(path):
-    try:
-        raw = _zstd_decompress(path)
-    except subprocess.CalledProcessError as e:
-        raise OSError(f"cannot decompress {path}") from e
+    with _open_session(path) as f:
+        raw = f.read()
     sid, entries = path.parent.name.removeprefix("session-"), []
     for line in raw.decode("utf-8", "replace").splitlines():
         try:
@@ -1465,7 +1579,7 @@ def _dsh_load(path):
 
 def dsh_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
-        "dsh", list((_dsh_dir() / "sessions").glob("*/session-*/session.v*.jsonl.zstd")), pattern,
+        "dsh", _dsh_files(), pattern,
         project_filter, since, newest_first, session, _dsh_project, _dsh_load, zipped=True,
         session_of=lambda p: p.parent.name.removeprefix("session-"),
     )
@@ -1481,6 +1595,10 @@ _CURSOR_WORKSPACE = re.compile(r"^Workspace Path: (.+)$", re.M)
 # Message blobs are JSON objects; the binary tree records, most of the bytes, are skipped by SQLite
 # without being read into Python.
 _CURSOR_JSON = "substr(data, 1, 1) = X'7B'"
+
+
+def _cursor_files():
+    return list((_cursor_dir() / "chats").glob("*/*/store.db"))
 
 
 def _cursor_messages(path):
@@ -1551,7 +1669,7 @@ def _cursor_mentions(path, pattern):
     try:
         conn = _open_db(path)
         with conn:
-            if (literal := _ascii_literal(pattern)) is not None:
+            if (literal := _ascii_literal(_json_pattern(pattern))) is not None:
                 escaped = re.sub(r"([%_\\])", r"\\\1", literal)
                 found = conn.execute(
                     f"SELECT 1 FROM blobs WHERE {_CURSOR_JSON} AND data LIKE ? ESCAPE '\\' LIMIT 1", (f"%{escaped}%",),
@@ -1567,7 +1685,7 @@ def _cursor_mentions(path, pattern):
 
 def cursor_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
-        "cursor", list((_cursor_dir() / "chats").glob("*/*/store.db")), pattern, project_filter, since,
+        "cursor", _cursor_files(), pattern, project_filter, since,
         newest_first, session, _cursor_project, _cursor_load, prefilter=_cursor_mentions,
         session_of=lambda p: p.parent.name,
     )
@@ -1580,6 +1698,10 @@ def cursor_hits(pattern, project_filter, since, newest_first=False, extra=frozen
 # of the conversation is runtime.session run events named by payload.event.kind. The workspace is in
 # runtime.session.metadata. Subagent sessions under <session id>/subagent/ are not read.
 _MUSE_THINKING = ("reasoning_committed", "reasoning_summary_committed")
+
+
+def _muse_files():
+    return list((_muse_dir() / "sessions").glob("*/*/*/*/session.jsonl"))
 
 
 def _muse_records(path):
@@ -1635,7 +1757,7 @@ def _muse_load(path):
 
 def muse_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
-        "muse", list((_muse_dir() / "sessions").glob("*/*/*/*/session.jsonl")), pattern, project_filter,
+        "muse", _muse_files(), pattern, project_filter,
         since, newest_first, session, _muse_project, _muse_load, session_of=lambda p: p.parent.name,
     )
 
@@ -1747,11 +1869,19 @@ def _agy_session_info(filepath):
     return _agy_workspaces().get(sid, "").replace("/", "-"), sid
 
 
+def _agy_files(since=None, session=None):
+    """The transcripts, found by glob since walking every folder under brain/ takes ten times as long."""
+    conversation = glob.escape(session.lower()) + "*" if session else "*"
+    return _stat_files(
+        (_antigravity_dir() / "brain").glob(f"{conversation}/.system_generated/logs/{_AGY_TRANSCRIPT}"),
+        since.timestamp() if since else float("-inf"),
+    )
+
+
 def antigravity_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _jsonl_hits(
-        "antigravity", [_antigravity_dir() / "brain"], pattern, since, classify_agy_line, _agy_session_info,
-        project_filter, _keep_agy, newest_first, extra, session=session, file_name=_AGY_TRANSCRIPT,
-        session_glob="{}/.system_generated/logs/" + _AGY_TRANSCRIPT, files_by_glob=True,
+        "antigravity", _agy_files(since, session), pattern, classify_agy_line, _agy_session_info,
+        project_filter, _keep_agy, newest_first, extra, session=session,
     )
 
 
@@ -2113,7 +2243,7 @@ def _main():
     pool = concurrent.futures.ThreadPoolExecutor(len(names)) if len(names) > 1 and _find_rg() else None
     if args.limit:
         def newest(name):
-            return list(itertools.islice(stream(name, True), args.limit))
+            return list(itertools.islice(stream(name, True), args.limit))[::-1]  # oldest first, as printed
 
         found = list(pool.map(newest, names)) if pool else [newest(name) for name in names]
         recent = sorted((h for hits in found for h in hits), key=lambda h: h.dt or _EPOCH)

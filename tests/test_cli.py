@@ -121,6 +121,10 @@ class CliTests(unittest.TestCase):
                 {"timestamp": f"2026-08-{day}T00:15:21Z", "type": "session_meta", "payload": {"id": name_sid, "cwd": "/code/demo"}},
                 {"timestamp": f"2026-08-{day}T00:16:00Z", "type": "response_item",
                  "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}},
+                {"timestamp": f"2026-08-{day}T00:16:01Z", "type": "response_item",
+                 "payload": {"type": "function_call_output", "call_id": "c", "output": "glorbish in tool output"}},
+                {"timestamp": f"2026-08-{day}T00:16:02Z", "type": "response_item",
+                 "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "it does"}]}},
             ]
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -138,6 +142,9 @@ class CliTests(unittest.TestCase):
 
             found = self.run_cli("search-clanker-history", "glorbish", "--agent", "codex", "-p", "demo", home=temporary)
             one = self.run_cli("search-clanker-history", ".", "--agent", "codex", "-s", "019ff954-f14e", "-t", "user", home=temporary)
+            context = self.run_cli("search-clanker-history", "benchmark", "--agent", "codex", "-A", "1", home=temporary)
+            tools = self.run_cli("search-clanker-history", "glorbish", "--agent", "codex", "-s", sid, "--tools", home=temporary)
+            elsewhere = self.run_cli("search-clanker-history", "glorbish", "--agent", "codex", "-P", "demo", home=temporary)
 
         self.assertEqual(found.returncode, 0, found.stderr)
         self.assertIn("── 2026-08-13 00:16 | codex | -code-demo | session:019ff954 ──", found.stdout)
@@ -145,6 +152,23 @@ class CliTests(unittest.TestCase):
         self.assertIn("[user] glorbish resumed", found.stdout)
         self.assertIn("2 match(es)", found.stdout)
         self.assertIn("1 match(es)", one.stdout)
+        self.assertIn("> [user] does a benchmark of glorbish exist\n  [assistant] it does", context.stdout)
+        self.assertIn("[tool] glorbish in tool output", tools.stdout)
+        self.assertIn("2 match(es)", tools.stdout)
+        self.assertIn("No matches found.", elsewhere.stdout)
+
+    @unittest.skipIf(sys.version_info >= (3, 14), "Python 3.14 decompresses without the zstd command")
+    def test_unreadable_compressed_sessions_are_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            day = Path(temporary) / ".codex" / "sessions" / "2026" / "08" / "13"
+            day.mkdir(parents=True)
+            (day / "rollout-2026-08-13T00-15-21-019ff954-f14e-76f0-b720-b0c377548adb.jsonl.zst").write_bytes(b"packed")
+            env = dict(os.environ, HOME=temporary, PATH=temporary, NO_COLOR="1")
+            env.pop("CODEX_HOME", None)
+            found = subprocess.run([sys.executable, "-m", "search_clanker_history", "x", "--agent", "codex"], env=env,
+                                   capture_output=True, text=True, check=False)
+
+        self.assertIn("1 compressed Codex sessions were not searched; install the zstd command", found.stderr)
 
     def test_opencode_database_is_searched(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -612,6 +636,61 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("session 1", found.stdout)
         self.assertLess(found.stdout.index("session 2"), found.stdout.index("session 3"))
         self.assertIn("2 match(es)", found.stdout)
+
+    def test_limit_orders_by_message_time_not_file_time(self):
+        # A long session modified last holds old matches; the newer matches are in a file modified earlier.
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / "projects" / "-code-demo"
+            project.mkdir(parents=True)
+            sessions = {
+                "a": (["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"], 1_770_000_000),
+                "b": (["2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z"], 1_767_600_000),
+            }
+            for name, (times, modified) in sessions.items():
+                path = project / f"{name}123abcd-0000-0000-0000-000000000000.jsonl"
+                path.write_text("".join(json.dumps(record("user", f"needle {t[:10]}", t)) + "\n" for t in times))
+                os.utime(path, (modified, modified))
+            newest = self.run_cli("search-clanker-history", "needle", "-n", "2", "--json", config_dir=temporary, home=temporary)
+            start = self.run_cli("search-clanker-history", "--after", "needle", "--json", config_dir=temporary, home=temporary)
+
+        texts = lambda result: [json.loads(line)["text"] for line in result.stdout.splitlines()]  # noqa: E731
+        self.assertEqual(texts(newest), ["needle 2026-01-03", "needle 2026-01-04"])
+        self.assertEqual(texts(start), ["needle 2026-01-04"])
+
+    def test_patterns_match_the_message_text_and_nothing_else_in_the_record(self):
+        texts = ['she said "hello there"', "first line\ndeploy it", "a tab\there and C:\\temp\\x", "one\ntwo three", "plain message"]
+        bash = {"type": "tool_use", "name": "Bash", "input": {"command": "echo " + "x" * 200 + ' "past the cut"', "timeout": 5}}
+        lines = [
+            *({**record("user", t, "2026-01-02T00:00:00Z"), "cwd": "/code/quux"} for t in texts),
+            {**record("assistant", "", "2026-01-02T00:00:01Z"), "cwd": "/code/quux",
+             "message": {"role": "assistant", "model": "claude-quux-1", "content": [{"type": "text", "text": "running it"}, bash]}},
+        ]
+        cases = {
+            'said "hello': [0],
+            r"\bdeploy\b": [1],
+            r"line\s+deploy": [1],
+            r"tab\there": [2],
+            r"C:\\temp": [2],
+            "^plain": [4],
+            "message$": [4],
+            "one.two": [3],
+            '"hello.{0,7}"': [0],
+            "tab(": [],
+            "quux": [],
+            "timeout": [],
+            "past the cut": [],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary) / "projects" / "-code-demo"
+            project.mkdir(parents=True)
+            (project / "0123abcd-0000-0000-0000-000000000000.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+            run = lambda *args: self.run_cli("search-clanker-history", *args, "--json", config_dir=temporary, home=temporary)  # noqa: E731
+            for pattern, expected in cases.items():
+                with self.subTest(pattern=pattern):
+                    found = [json.loads(line)["text"] for line in run(pattern).stdout.splitlines()]
+                    self.assertEqual(found, [texts[i] for i in expected])
+            self.assertEqual(run("quux", "--tools").stdout, "")
+            self.assertIn("running it", run('"past the cut"', "--tools").stdout)
 
     def test_context_lines_are_read_around_the_match_offset(self):
         with tempfile.TemporaryDirectory() as temporary:
