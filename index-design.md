@@ -1,6 +1,6 @@
 # Faster searches, and an optional index of messages
 
-Searching a large history had become slow: with 20 GB of history from 12 coding agents, `sch deadline` took 4.6 minutes. This document explains where the time went, what every search now does differently, and why the rest of the speed-up is an index that stays off until you turn it on.
+Searching a large history had become slow: with 20 GB of history from 12 coding agents, `sch deadline` took 5.5 minutes. This document explains where the time went, what every search now does differently, and why the rest of the speed-up is an index that stays off until you turn it on.
 
 ## Result
 
@@ -13,17 +13,17 @@ The table compares the version before these changes, the new version scanning th
 
 | Search | Before | Scanning now | With the index |
 | --- | --- | --- | --- |
-| `deadline`, a word with 1,562 matches | 276 s | 24 s | 3.1 s |
-| The same, most memory in use | 7.3 GB | 0.6 GB | 0.1 GB |
-| `deadline -n 20`, its 20 newest matches | 5.9 s | 3.5 s | 0.76 s |
-| `deadline --since 1d` | 4.7 s | 2.4 s | 0.50 s |
-| `frobnicate`, a word that is not there | 13 s | 14 s | 1.8 s |
-| `deadline` in 1 GB of Claude Code history | 1.1 s | 1.0 s | 0.20 s |
-| `frobnicate` in 1 GB of Claude Code history | 0.25 s | 0.25 s | 0.15 s |
+| `deadline`, a word with 1,569 matches | 330 s | 16 s | 1.2 s |
+| The same, most memory in use | 7.3 GB | 0.7 GB | 0.1 GB |
+| `deadline -n 20`, its 20 newest matches | 6.1 s | 5.7 s | 0.56 s |
+| `deadline --since 1d` | 7.7 s | 6.1 s | 0.82 s |
+| `frobnicate`, a word that is not there | 11 s | 12 s | 2.5 s |
+| `deadline` in 1 GB of Claude Code history | 0.20 s | 0.20 s | 0.15 s |
+| `frobnicate` in 1 GB of Claude Code history | 0.20 s | 0.20 s | 0.10 s |
 
-"Before" is version 0.3.3 with the reading of compressed Codex sessions that was added after it. The times are medians, except for the first number, which is one run. The versions took turns on a 32-core machine that was busy with other work (load averages of 22 to 74), so a quiet machine is faster.
+"Before" is version 0.3.3 with the reading of compressed Codex sessions that was added after it. The times are medians, except for the first number, which is one run. The versions took turns on a 32-core machine that was busy with other work (load averages of 21 to 78), so a quiet machine is faster.
 
-The same was done with 22 searches that coding agents had really run there, picked at random. For the 17 without `--tools`, the median went from 19.6 seconds to 8.3 by scanning and 1.3 with the index, and the slowest from 128 seconds to 28 and 3. The five with `--tools`, which the index does not cover, went from a median of 6.7 seconds to 3.1.
+The same was done with 22 searches that coding agents had really run there, picked at random. For the 17 without `--tools`, the median went from 14.2 seconds to 5.1 by scanning and 1.1 with the index, and the slowest from 148 seconds to 25 and 13. The five with `--tools`, which the index does not cover, are about as slow as before: they took 44 seconds together, and 41 now.
 
 The index is off by default because a history of ordinary size does not need it, as the last rows of the table show, and because it is a second copy of private conversations.
 
@@ -57,7 +57,7 @@ The index is in `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is 
 - `text/` has a text file for each session with one message per line, including reasoning and leaving out tool calls and their output.
 - `index.db`, a [SQLite](https://www.sqlite.org/) database, records which session each file holds and how far its history has been read, and the time and role of each line.
 
-A search first lists the history and compares each session's size and modification time with what the index recorded, which takes 0.2 to 0.3 seconds for 9,672 sessions. It reads what is new, then runs the same engine as before on the text files instead of the history. Nothing runs between searches.
+A search first lists the history and compares each session's size and modification time with what the index recorded, which takes 0.2 to 0.3 seconds for 9,672 sessions, or a second and more when the machine is short of memory and has to read the folders from disk again. It reads what is new, then runs the same engine as before on the text files instead of the history. Nothing runs between searches.
 
 A session that has grown is read on from where the last search stopped, if it is still the same file and the 1,024 bytes before that point have not changed. Otherwise it is read again from the start, so a message that was edited out, or a password that was masked, leaves the index too. A session that was deleted leaves the index at the next search of that agent.
 
@@ -86,7 +86,7 @@ The sizes and times of the last three rows are scaled up from samples of 100 to 
 
 A setting that is on by default has to suit people who never read about it. This one would cost them something for little gain:
 
-- An ordinary history is fast to scan. Claude Code [deletes sessions after 30 days](https://code.claude.com/docs/en/claude-directory.md) by default, and a search of 1 GB of its history took 1.0 seconds without the index and 0.2 with it.
+- An ordinary history is fast to scan. Claude Code [deletes sessions after 30 days](https://code.claude.com/docs/en/claude-directory.md) by default, and a search of 1 GB of its history took 0.2 seconds without the index and 0.15 with it.
 - History holds whatever people and agents wrote, including secrets. A second copy, in a place they may not know about, should be their decision.
 - Indexers that start by themselves have surprised people. [ctx](https://github.com/ctxrs/ctx), another search tool for agent history, indexes automatically, and has had reports of [an indexer left running after one search of an empty folder](https://github.com/ctxrs/ctx/issues/1124) and of [two 58 GB copies of an index of 26 GB of history](https://github.com/ctxrs/ctx/issues/1192). Both are closed.
 
@@ -96,7 +96,14 @@ People find it in three ways: the README, `--help`, and a one-line tip after a s
 
 ## Tool output is not indexed
 
-Tool calls and their output are about 5.8 GB of text here, 11 times the messages. Indexing them would make a larger copy with more secrets in it, for the quarter of searches that use `--tools`. If they become the ones people wait for, the same design can hold tool text in a second set of files, read only with `--tools`.
+Tool calls and their output are about 5.8 GB of text here, 11 times the messages. Indexing them would make a larger copy with more secrets in it, for the quarter of searches that use `--tools`. They are where most of the waiting is left, though: the five `--tools` searches took 41 of the 72 seconds that all 22 real searches took with the index on. The same design can hold tool text in a second set of files, read only with `--tools`, for anyone who accepts the larger copy.
+
+## Reading limits a scan, and Python limits an indexed search
+
+Two comparisons on the test machine, with the programs taking turns, show how much time is left to save:
+
+- Without the index, `sch deadline` on the Claude Code and Codex history took 15 and 26 seconds, and ripgrep alone took 13 and 16 on the same files. Most of that is reading the history, so only a search of less text can be much faster.
+- With the index, `sch deadline` took 0.8 seconds. Listing the same folders, reading the same database table and searching the same text with `find`, the SQLite shell and ripgrep took 0.1. The rest is Python: starting it, comparing each session with the index, and reading and printing the matches. Larger batches and listing the agents' sessions in threads did not shorten it. A compiled program could.
 
 ## The results are the same as a scan's
 

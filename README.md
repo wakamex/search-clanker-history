@@ -180,7 +180,7 @@ Searches use the fastest available engine:
 
 The tool uses whichever engine is available, in the order above.
 
-On 20 GB of history from 12 agents, on a busy 32-core machine, a search for a common word took 24 seconds, or 4 for its 20 newest matches and 2.4 for the last day. With the index these took 3, 0.8 and 0.5 seconds. On 1 GB of history the same word took 1.0 seconds without the index and 0.2 with it.
+On 20 GB of history from 12 agents, on a busy 32-core machine, a search for a common word took 16 seconds, or 6 for its 20 newest matches and 6 for the last day. With the index these took 1.2, 0.6 and 0.8 seconds. On 1 GB of history the same word took 0.2 seconds without the index and 0.15 with it.
 
 Tool output is the bulk of agent history, so ripgrep's matching lines are streamed and tool-only lines are dropped by a byte check before they are decoded or parsed. Rows of the SQLite histories are passed to ripgrep as well. `--since` skips files last modified before it, `-n` stops reading older files once no newer match can turn up, and `-A`/`-B` read only the lines around each match. See [performance.md](https://github.com/wakamex/search-clanker-history/blob/main/performance.md) for earlier measurements and the ideas considered.
 
