@@ -24,8 +24,8 @@ def record(role, text, timestamp):
 
 
 class CliTests(unittest.TestCase):
-    def run_cli(self, *args, config_dir=None, home=None, tz="UTC"):
-        env = dict(os.environ, NO_COLOR="1", TZ=tz)
+    def run_cli(self, *args, config_dir=None, home=None, tz="UTC", env=None):
+        extra, env = env or {}, dict(os.environ, NO_COLOR="1", TZ=tz)
         for name in ("CODEX_HOME", "HERMES_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "GROK_HOME", "DSH_HOME", "DEVIN_SESSIONS_DIR",
                      "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
             env.pop(name, None)
@@ -34,7 +34,7 @@ class CliTests(unittest.TestCase):
         if config_dir is not None:
             env["CLAUDE_CONFIG_DIR"] = str(config_dir)
         return subprocess.run(
-            args, capture_output=True, text=True, env=env, check=False
+            args, capture_output=True, text=True, env={**env, **extra}, check=False
         )
 
     def test_entry_points_report_the_package_version(self):
@@ -912,6 +912,16 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("session 0", found.stdout)
         self.assertIn("session 1", found.stdout)
         self.assertIn("session 2", found.stdout)
+
+    def test_the_ripgrep_configuration_file_is_not_used(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            self.write_sessions(Path(temporary), 1)
+            settings = Path(temporary) / "ripgreprc"
+            settings.write_text("--max-columns=50\n")
+            with mock.patch.dict(os.environ, RIPGREP_CONFIG_PATH=str(settings)):
+                found = self.run_cli("search-clanker-history", "needle", config_dir=temporary, home=temporary)
+
+        self.assertIn("1 match(es)", found.stdout)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     @unittest.skipUnless(shutil.which("rg"), "needs ripgrep")

@@ -628,12 +628,21 @@ def _find_rg():
 _RG_LINE_RE = re.compile(rb"^(.+?):(\d+):")
 
 
-class _RgRejectedPattern(Exception):
-    """rg exited with a usage error and no output, e.g. for a regex only Python's re accepts."""
+@functools.lru_cache(maxsize=None)
+def _rg_accepts(pattern):
+    """Whether ripgrep is here and takes the pattern; it has no lookarounds or backreferences, which Python's re has."""
+    if not _find_rg():
+        return False
+    try:
+        tried = subprocess.run([*_rg_command(), "-q", "-e", pattern, "-"], input=b"", capture_output=True)
+    except OSError:
+        return False
+    return tried.returncode != 2
 
 
-def _rg_rejects(pattern):
-    return subprocess.run([_find_rg(), "-q", "-i", "-e", pattern, "-"], input=b"", capture_output=True).returncode == 2
+def _rg_command():
+    """rg, ignoring case and its configuration file, whose settings could hide or cut lines."""
+    return [_find_rg(), "--no-config", "-i"]
 
 
 def _scan_rg(pattern, paths, keep=None, line_prefix=None):
@@ -643,24 +652,20 @@ def _scan_rg(pattern, paths, keep=None, line_prefix=None):
     other line itself instead of shipping it to Python. `keep(raw_output_line)` drops
     further lines before any other work.
     """
-    cmd = [_find_rg(), "--no-heading", "-H", "-b", "-i"]
+    cmd = [*_rg_command(), "--no-heading", "-H", "-b"]
     if any(path.endswith(".zst") for path in paths):
         cmd.append("-z")  # rg decompresses with the zstd command
     if line_prefix:
         pattern = f"{line_prefix}.*(?:{pattern})"
     cmd += ["-e", pattern, "--", *paths]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    found = False
     try:
         for raw in proc.stdout:
-            found = True
             if keep is not None and not keep(raw):
                 continue
             m = _RG_LINE_RE.match(raw, 0, 4096)
             if m:
                 yield os.fsdecode(m.group(1)), int(m.group(2)), raw[m.end():].removesuffix(b"\n")
-        if proc.wait() == 2 and not found and _rg_rejects(pattern):  # else it could not read a file
-            raise _RgRejectedPattern
     finally:
         proc.kill()
         proc.stdout.close()
@@ -670,14 +675,14 @@ def _scan_rg(pattern, paths, keep=None, line_prefix=None):
 def _scan(pattern, paths, keep=None, line_prefix=None):
     """Yield (path, line_offset, line_bytes) for lines matching a valid regex. Prefers rg, then hyperscan, then mmap+re."""
     unread = paths
-    if _find_rg():
+    if _rg_accepts(pattern):
         zstd = shutil.which("zstd")  # rg reads .zst files through this command
         by_rg = [path for path in paths if zstd or not path.endswith(".zst")]
         try:
             if by_rg:
                 yield from _scan_rg(pattern, by_rg, keep, line_prefix)
             unread = [path for path in paths if not zstd and path.endswith(".zst")]
-        except (OSError, _RgRejectedPattern):
+        except OSError:  # such as a command line too long for the system
             pass
     if unread:
         yield from _scan_python(pattern, unread)
@@ -753,7 +758,7 @@ def _read_codex_projects(paths):
     paths = [path for path in paths if path.endswith(".zst") and path not in _codex_cwd_cache]
     if not (paths and _find_rg() and shutil.which("zstd")):
         return
-    cmd = [_find_rg(), "-z", "-m1", "-o", "--no-heading", "-H", "--no-messages", "-e", _CODEX_CWD_RE.pattern.decode(), "--"]
+    cmd = [*_rg_command(), "-z", "-m1", "-o", "--no-heading", "-H", "--no-messages", "-e", _CODEX_CWD_RE.pattern.decode(), "--"]
     for i in range(0, len(paths), 1000):  # stay under the argument length limit
         for line in subprocess.run(cmd + paths[i:i + 1000], capture_output=True).stdout.splitlines():
             path, _, member = line.partition(b".jsonl.zst:")
@@ -1111,27 +1116,39 @@ def file_hits(path, pattern, project_filter, newest_first=False):
 
 
 def _open_db(path):
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.create_function(
-        "regexp", 2,
-        lambda pat, val: bool(val) and _mentions(pat)(val),
-        deterministic=True,
-    )
-    return conn
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
 
-def _db_hits(source, db_path, pattern, project_filter, candidate_sql, load_session, newest_first, session=None):
+def _mentioning(rows, pattern):
+    """The keys of the rows whose text the pattern can match; rows gives (key, JSON or plain text as bytes)."""
+    rows = ((key, text.replace(b"\n", b"\\n")) for key, text in rows if text)  # each on one line, as JSON writes it
+    if not _rg_accepts(_json_pattern(pattern)):
+        mentions = _mentions(pattern)
+        return {key for key, text in rows if mentions(text)}
+    keys = []
+    with tempfile.TemporaryFile() as found:  # a pipe could fill up while rows are still being written
+        # -M 1 prints a line's number without its text
+        cmd = [*_rg_command(), "-a", "-n", "-M", "1", "-e", _json_pattern(pattern), "-"]
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=found, stderr=subprocess.DEVNULL) as rg:
+            for key, text in rows:
+                keys.append(key)
+                rg.stdin.write(text + b"\n")
+        found.seek(0)
+        return {keys[int(line.split(b":", 1)[0]) - 1] for line in found}
+
+
+def _db_hits(source, db_path, pattern, project_filter, since, text_sql, load_session, newest_first, session=None):
     """Shared driver: find candidate sessions, normalize each, yield matching entries.
 
-    candidate_sql selects session ids whose raw rows match `?`, or is a function of the
-    connection that returns that SQL. load_session(conn, sid) returns (project, [(dt, type, role, text)]).
+    text_sql selects the session id and stored text of every row, or is a function of the connection
+    that returns that SQL. load_session(conn, sid) returns (project, [(dt, type, role, text)]).
     """
-    if not db_path.exists():
-        return
+    if not _stat_files([db_path, Path(f"{db_path}-wal")], since.timestamp() if since else float("-inf")):
+        return  # not there, or last written before `since`
     try:
         conn = _open_db(db_path)
-        sql = candidate_sql(conn) if callable(candidate_sql) else candidate_sql
-        sessions = [r[0] for r in conn.execute(sql, (pattern,) * sql.count("?"))]
+        rows = conn.execute(text_sql(conn) if callable(text_sql) else text_sql)
+        sessions = sorted(_mentioning((row for row in rows if _in_session(row[0], session)), pattern))
     except sqlite3.Error as e:
         print(f"warning: cannot read {source} history at {db_path}: {e}", file=sys.stderr)
         return
@@ -1139,8 +1156,6 @@ def _db_hits(source, db_path, pattern, project_filter, candidate_sql, load_sessi
     hits = []
     with conn:
         for sid in sessions:
-            if not _in_session(sid, session):
-                continue
             project, entries = load_session(conn, sid)
             if project_filter and not project_filter(project):
                 continue
@@ -1210,16 +1225,16 @@ def _opencode_load(conn, sid):
 
 def opencode_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _db_hits(
-        "opencode", _opencode_db(), pattern, project_filter,
-        "SELECT DISTINCT session_id FROM part WHERE data REGEXP ?", _opencode_load, newest_first, session,
+        "opencode", _opencode_db(), pattern, project_filter, since,
+        "SELECT session_id, CAST(data AS BLOB) FROM part", _opencode_load, newest_first, session,
     )
 
 
 def zcode_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     # Zcode keeps its sessions in OpenCode's schema.
     yield from _db_hits(
-        "zcode", _zcode_db(), pattern, project_filter,
-        "SELECT DISTINCT session_id FROM part WHERE data REGEXP ?", _opencode_load, newest_first, session,
+        "zcode", _zcode_db(), pattern, project_filter, since,
+        "SELECT session_id, CAST(data AS BLOB) FROM part", _opencode_load, newest_first, session,
     )
 
 
@@ -1261,9 +1276,10 @@ def _hermes_load(conn, sid):
 
 def hermes_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _db_hits(
-        "hermes", _hermes_db(), pattern, project_filter,
-        lambda conn: "SELECT DISTINCT session_id FROM messages WHERE content REGEXP ? OR tool_calls REGEXP ?"
-        + (f" OR {_hermes_reasoning_sql(conn)} REGEXP ?" if "thinking" in extra else ""),
+        "hermes", _hermes_db(), pattern, project_filter, since,
+        lambda conn: " UNION ALL ".join(
+            f"SELECT session_id, CAST({column} AS BLOB) FROM messages" for column in ("content", "tool_calls", _hermes_reasoning_sql(conn))
+        ),
         _hermes_load, newest_first, session,
     )
 
@@ -1277,25 +1293,15 @@ def hermes_hits(pattern, project_filter, since, newest_first=False, extra=frozen
 _REGEX_SPECIAL = frozenset(".^$*+?{}[]\\|()")
 
 
-def _ascii_literal(pattern):
-    """The pattern as plain text when it is ASCII with no regex syntax, so it matches only itself."""
-    return pattern if pattern.isascii() and not _REGEX_SPECIAL & set(pattern) else None
-
-
 @functools.lru_cache(maxsize=None)
 def _mentions(pattern):
-    """A cheap check of raw history, as bytes or text, that is true wherever the pattern can match a message in it."""
+    """A check of raw history that is true wherever the pattern can match a message in it, for use without rg."""
     raw_pattern = _json_pattern(pattern)
-    if (literal := _ascii_literal(raw_pattern)) is not None:  # several times faster than a case-insensitive regex
-        as_text, as_bytes = literal.lower(), literal.lower().encode()
-        return lambda raw: (as_text if isinstance(raw, str) else as_bytes) in raw.lower()
-    regexes = [_message_regex(p) for p in dict.fromkeys((raw_pattern, pattern))]  # the pattern itself for plain-text columns
-
-    def check(raw):
-        text = raw if isinstance(raw, str) else raw.decode("utf-8", "ignore")
-        return any(regex.search(text) for regex in regexes)
-
-    return check
+    if raw_pattern.isascii() and not _REGEX_SPECIAL & set(raw_pattern):  # several times faster than a case-insensitive regex
+        literal = raw_pattern.lower().encode()
+        return lambda raw: literal in raw.lower()
+    regex = _message_regex(raw_pattern)
+    return lambda raw: regex.search(raw.decode("utf-8", "ignore")) is not None
 
 
 @functools.lru_cache(maxsize=None)
@@ -1383,30 +1389,20 @@ def _files_mentioning(pattern, paths, zipped=False):
 
     `zipped` files are compressed; rg searches them decompressed, and without rg every one is kept.
     """
-    rg = _find_rg()
-    if rg and paths and (not zipped or shutil.which("zstd")):  # rg -z decompresses with the zstd command
-        found = set()
+    found = set()
+    if _rg_accepts(_json_pattern(pattern)) and (not zipped or shutil.which("zstd")):  # rg -z decompresses with the zstd command
+        cmd = [*_rg_command(), "-l", "--no-messages", *(["-z"] if zipped else []), "-e", _json_pattern(pattern), "--"]
         for i in range(0, len(paths), 1000):  # stay under the argument length limit
-            out = subprocess.run(
-                [rg, "-l", "-i", "--no-messages", *(["-z"] if zipped else []), "-e", _json_pattern(pattern), "--",
-                 *map(str, paths[i:i + 1000])],
-                capture_output=True,
-            )
-            if out.returncode == 2 and not out.stdout:
-                break  # a pattern only Python's re accepts; scan in Python instead
-            found.update(Path(os.fsdecode(line)) for line in out.stdout.splitlines())
-        else:
-            return found
+            out = subprocess.run([*cmd, *map(str, paths[i:i + 1000])], capture_output=True).stdout
+            found.update(Path(os.fsdecode(line)) for line in out.splitlines())
+        return found
     if zipped:
         return set(paths)
     mentions = _mentions(pattern)
-    found = set()
     for path in paths:
-        try:
+        with contextlib.suppress(OSError):
             if mentions(path.read_bytes()):
                 found.add(path)
-        except OSError:
-            pass
     return found
 
 
@@ -1422,7 +1418,7 @@ def _gemini_load(path):
 def gemini_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
         "gemini", _gemini_files(), pattern, project_filter, since, newest_first, session, _gemini_project, _gemini_load,
-        session_of=lambda p: p.stem.rsplit("-", 1)[-1],  # session-<time>-<first 8 characters of the id>
+        lambda p: p.stem.rsplit("-", 1)[-1],  # session-<time>-<first 8 characters of the id>
     )
 
 
@@ -1431,16 +1427,15 @@ def gemini_hits(pattern, project_filter, since, newest_first=False, extra=frozen
 
 def _session_file_hits(
     source, paths, pattern, project_filter, since, newest_first, session, project_of, load,
-    zipped=False, prefilter=True, session_of=None,
+    session_of, mentioning=_files_mentioning,
 ):
     """Hits from session files: load(path) returns (session id, [(dt, type, role, text)]).
 
-    Files modified before `since` are skipped, and with `prefilter` only files whose raw bytes the
-    pattern can match are loaded (`zipped` files are searched decompressed). A callable `prefilter(path,
-    pattern)` replaces that check, for files whose raw bytes split a message. `session_of(path)` gives
-    the session id a path names, or a prefix of it, so other sessions' files are never read.
+    Files modified before `since` are skipped, and only those that `mentioning(pattern, paths)` returns, whose
+    stored text the pattern can match, are loaded. `session_of(path)` gives the session id a path names, or a
+    prefix of it, so other sessions' files are never read.
     """
-    if session and session_of:
+    if session:
         wanted = session.lower()
         paths = [p for p in paths if (sid := session_of(p).lower()).startswith(wanted) or wanted.startswith(sid)]
     files = _unpackable(source, _stat_files(paths, since.timestamp() if since else float("-inf")))
@@ -1450,13 +1445,7 @@ def _session_file_hits(
     if project_filter:
         files = [f for f in files if project_filter(project_of(f[1]))]
     regex = _message_regex(pattern)
-    if callable(prefilter):
-        # Threads, since a prefilter that runs inside SQLite releases the interpreter lock.
-        with concurrent.futures.ThreadPoolExecutor(16) as pool:
-            checked = pool.map(lambda p: (p, prefilter(p, pattern)), [p for _, p in files])
-            candidates = {p for p, found in checked if found}
-    else:
-        candidates = _files_mentioning(pattern, [p for _, p in files], zipped)
+    candidates = mentioning(pattern, [p for _, p in files])
     files = [f for f in files if f[1] in candidates]
 
     def hits_in(path):
@@ -1525,7 +1514,7 @@ def _grok_load(path):
 def grok_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
         "grok", _grok_files(), pattern, project_filter,
-        since, newest_first, session, _grok_project, _grok_load, session_of=lambda p: p.parent.name,
+        since, newest_first, session, _grok_project, _grok_load, lambda p: p.parent.name,
     )
 
 
@@ -1591,8 +1580,8 @@ def _dsh_load(path):
 def dsh_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
         "dsh", _dsh_files(), pattern,
-        project_filter, since, newest_first, session, _dsh_project, _dsh_load, zipped=True,
-        session_of=lambda p: p.parent.name.removeprefix("session-"),
+        project_filter, since, newest_first, session, _dsh_project, _dsh_load,
+        lambda p: p.parent.name.removeprefix("session-"), functools.partial(_files_mentioning, zipped=True),
     )
 
 
@@ -1671,34 +1660,22 @@ def _cursor_load(path):
     return path.parent.name, entries
 
 
-def _cursor_mentions(path, pattern):
-    """Whether any message blob can match: a database page splits long blobs, so the raw file cannot be searched.
+def _cursor_mentioning(pattern, paths):
+    """The chats with a message the pattern can match; a database page splits long blobs, so rg cannot search the files."""
+    def blobs():
+        for path in paths:
+            with contextlib.suppress(sqlite3.Error), contextlib.closing(_open_db(path)) as conn:
+                for data, in conn.execute(f"SELECT CAST(data AS BLOB) FROM blobs WHERE {_CURSOR_JSON}"):
+                    yield path, data
 
-    Plain ASCII text is matched by SQLite's LIKE, which ignores ASCII case as the search does and runs
-    without the interpreter lock, so chats are checked in parallel; other patterns are checked in Python.
-    """
-    try:
-        conn = _open_db(path)
-        with conn:
-            if (literal := _ascii_literal(_json_pattern(pattern))) is not None:
-                escaped = re.sub(r"([%_\\])", r"\\\1", literal)
-                found = conn.execute(
-                    f"SELECT 1 FROM blobs WHERE {_CURSOR_JSON} AND data LIKE ? ESCAPE '\\' LIMIT 1", (f"%{escaped}%",),
-                ).fetchone() is not None
-            else:
-                mentions = _mentions(pattern)
-                found = any(mentions(data) for (data,) in conn.execute(f"SELECT data FROM blobs WHERE {_CURSOR_JSON}"))
-        conn.close()
-        return found
-    except sqlite3.Error:
-        return False
+    return _mentioning(blobs(), pattern)
 
 
 def cursor_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
         "cursor", _cursor_files(), pattern, project_filter, since,
-        newest_first, session, _cursor_project, _cursor_load, prefilter=_cursor_mentions,
-        session_of=lambda p: p.parent.name,
+        newest_first, session, _cursor_project, _cursor_load,
+        lambda p: p.parent.name, _cursor_mentioning,
     )
 
 
@@ -1769,7 +1746,7 @@ def _muse_load(path):
 def muse_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _session_file_hits(
         "muse", _muse_files(), pattern, project_filter,
-        since, newest_first, session, _muse_project, _muse_load, session_of=lambda p: p.parent.name,
+        since, newest_first, session, _muse_project, _muse_load, lambda p: p.parent.name,
     )
 
 
@@ -1815,8 +1792,8 @@ def _devin_load(conn, sid):
 
 def devin_hits(pattern, project_filter, since, newest_first=False, extra=frozenset(), session=None):
     yield from _db_hits(
-        "devin", _devin_db(), pattern, project_filter,
-        "SELECT DISTINCT session_id FROM message_nodes WHERE chat_message REGEXP ?", _devin_load, newest_first, session,
+        "devin", _devin_db(), pattern, project_filter, since,
+        "SELECT session_id, CAST(chat_message AS BLOB) FROM message_nodes", _devin_load, newest_first, session,
     )
 
 

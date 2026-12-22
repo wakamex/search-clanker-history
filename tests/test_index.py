@@ -1,12 +1,10 @@
-"""The message index: it gives a scan's results, follows the history, and a search works without it."""
+"""The message index follows the history, and a search works without it. test_same_results.py compares its results."""
 
-import contextlib
 import hashlib
 import importlib.util
 import inspect
 import json
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -21,27 +19,6 @@ import test_cli  # noqa: E402
 spec = importlib.util.spec_from_file_location("indexed_cli", Path(__file__).parents[1] / "src" / "search_clanker_history" / "cli.py")
 cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
-
-
-class SameResultsTests(test_cli.CliTests):
-    """Every search in test_cli again, each also with the index, which must print the same."""
-
-    def run_cli(self, *args, home=None, **kwargs):
-        scanned = super().run_cli(*args, home=home, **kwargs)
-        if home is None:
-            return scanned
-        config = Path(home) / ".config" / "search-history" / "config.json"
-        config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text('{"index": true}')
-        indexed = super().run_cli(*args, home=home, **kwargs)
-        config.unlink()
-        self.assertEqual((indexed.returncode, indexed.stdout), (scanned.returncode, scanned.stdout), args)
-        self.assertNotIn("index cannot be used", indexed.stderr)
-        if indexed.returncode == 0 and not {"--tools", "--file"} & set(args):
-            with contextlib.closing(sqlite3.connect(Path(home) / ".cache" / "search-history" / "index.db")) as conn:
-                held = {agent for agent, in conn.execute("SELECT agent FROM sessions")}
-            self.assertLessEqual(set(re.findall(r"^── \S+ \S+ \| (\w+) \|", indexed.stdout, re.M)), held, "found by a scan")
-        return indexed
 
 
 class IndexTests(unittest.TestCase):
