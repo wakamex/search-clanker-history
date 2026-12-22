@@ -258,16 +258,19 @@ _CLAUDE_HARNESS_PREFIXES = (
 def classify_line(obj):
     """Return (type, role, text) for a parsed JSONL line, or None to skip.
 
-    User records written by the harness rather than sent to the agent are tool entries, so -t user
-    keeps only messages that start a turn.
+    Records written by the harness rather than sent by the user or the agent are tool entries, so -t user
+    keeps only the messages a user, another agent or a finished task sent.
     """
     entry = _classify_claude(obj)
+    if entry and obj.get("type") == "api-request-blob":  # an API request's messages: injected context, and the conversation again
+        return ("tool", *entry[1:])
     if entry and entry[1] == "user" and entry[0] == "user":
         content = (obj.get("message") or {}).get("content")
         carries_result = isinstance(content, list) and any(
             isinstance(b, dict) and b.get("type") == "tool_result" for b in content
         )  # a tool result with a reminder or note attached as text
-        if carries_result or obj.get("isMeta") or entry[2].lstrip().startswith(_CLAUDE_HARNESS_PREFIXES):
+        is_meta = obj.get("isMeta") or (obj.get("attachment") or {}).get("isMeta")
+        if carries_result or is_meta or entry[2].lstrip().startswith(_CLAUDE_HARNESS_PREFIXES):
             return ("tool", "user", entry[2])
     return entry
 
@@ -277,7 +280,9 @@ def _classify_claude(obj):
     if ltype in ("file-history-snapshot", "progress"):
         return None
 
-    msg = obj.get("message", {})
+    msg, attachment = obj.get("message", {}), obj.get("attachment") or {}
+    if ltype == "attachment" and attachment.get("type") == "queued_command":  # a message sent while the agent was working
+        ltype, msg = "user", {"role": "user", "content": attachment.get("prompt")}
     role = msg.get("role") or ltype
 
     # User lines with plain string content
@@ -803,21 +808,16 @@ def _lines_before(f, offset):
     yield head
 
 
-def _context_entries(lines, n, classify, keep, extra, backward=False):
-    """The first n entries among `lines` that the search would show, nearest first."""
-    found = []
-    if n <= 0:
-        return found
-    for raw in itertools.islice(lines, _CONTEXT_SCAN_LINES):
-        if not keep(raw, extra):
-            continue
-        entries = [entry[1:] for entry in _line_messages(raw, classify)[1]]
-        for entry in reversed(entries) if backward else entries:
-            if _visible(entry[0], extra):
-                found.append(entry)
-                if len(found) == n:
-                    return found
-    return found
+def _context_entries(beside, lines, n, classify, keep, extra, backward=False):
+    """The n messages nearest to a match that the search would show: from `beside`, on the match's own line, then from `lines`."""
+    def nearest_first():
+        yield from reversed(beside) if backward else beside
+        for raw in itertools.islice(lines, _CONTEXT_SCAN_LINES):
+            if keep(raw, extra):
+                messages = _line_messages(raw, classify)[1]
+                yield from reversed(messages) if backward else messages
+
+    return [m[1:] for m in itertools.islice((m for m in nearest_first() if _visible(m[1], extra)), max(n, 0))]
 
 
 @functools.lru_cache(maxsize=2)
@@ -829,11 +829,12 @@ def _unpacked(path):
     return f
 
 
-def _jsonl_context(filepath, offset, before, after, classify, keep, extra):
+def _jsonl_context(filepath, offset, messages, i, before, after, classify, keep, extra):
+    """The messages around the i-th of the messages on the line at `offset`."""
     try:
         with contextlib.nullcontext(_unpacked(filepath)) if filepath.endswith(".zst") else open(filepath, "rb") as f:
-            earlier = _context_entries(_lines_before(f, offset), before, classify, keep, extra, backward=True)
-            later = _context_entries(_lines_after(f, offset), after, classify, keep, extra)
+            earlier = _context_entries(messages[:i], _lines_before(f, offset), before, classify, keep, extra, backward=True)
+            later = _context_entries(messages[i + 1:], _lines_after(f, offset), after, classify, keep, extra)
     except OSError:
         return [], []
     return earlier[::-1], later
@@ -868,8 +869,11 @@ def _has_any(line, markers):
     return any(m in line for m in markers)
 
 
+_CLAUDE_REQUEST = (b'{"type":"api-request-blob"', b'{"type": "api-request-blob"')
+
+
 def _keep_claude(line, extra):
-    return "tool" in extra or _has_any(line, _TEXT) or not _has_any(line, _TOOL)
+    return "tool" in extra or not line.startswith(_CLAUDE_REQUEST) and (_has_any(line, _TEXT) or not _has_any(line, _TOOL))
 
 
 # Codex message lines start `{"timestamp":...,("ordinal":N,)"type":"response_item","payload":{"type":"message"`;
@@ -976,11 +980,11 @@ def _jsonl_hits(
             return
         obj, messages = _line_messages(line, classify)
         in_tool_input = "tool" in extra and any(regex.search(s) for s in _strings(_tool_inputs(obj)))
-        for dt, kind, role, text in messages:
+        for i, (dt, kind, role, text) in enumerate(messages):
             if regex.search(text) or (in_tool_input and (kind == "tool" or len(messages) == 1)):
                 yield Hit(
                     source, *session_info(path), dt, kind, role, text,
-                    lambda b, a, x: _jsonl_context(path, offset, b, a, classify, keep, x),
+                    lambda b, a, x, i=i: _jsonl_context(path, offset, messages, i, b, a, classify, keep, x),
                 )
 
     yield from _scan_hits(

@@ -217,7 +217,7 @@ class CliTests(unittest.TestCase):
                 {"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE",
                  "created_at": "2026-01-02T03:04:07Z", "content": "utils.py: def glorpify"},
                 {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-                 "created_at": "2026-01-02T03:04:08Z", "content": "glorpify is in utils"},
+                 "created_at": "2026-01-02T03:04:08Z", "content": "glorpify is in utils", "thinking": "found it, so report"},
             ]
             (logs / "transcript_full.jsonl").write_text("".join(json.dumps(step) + "\n" for step in steps))
             (logs / "transcript.jsonl").write_text(json.dumps({**steps[0], "content": "glorpify duplicate"}) + "\n")
@@ -230,6 +230,7 @@ class CliTests(unittest.TestCase):
             plain = self.run_cli("search-clanker-history", "glorpify", "--agent", "antigravity", "-B", "1", home=temporary)
             thinking = self.run_cli("search-clanker-history", "check first", "--thinking", "-p", "demo", home=temporary)
             tools = self.run_cli("search-clanker-history", "glorpify", "--tools", "--thinking", home=temporary)
+            same_line = self.run_cli("search-clanker-history", "so report", "--thinking", "-A", "1", home=temporary)
 
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertIn("── 2026-01-02 03:04 | antigravity | -code-demo | session:1946fe8f ──", plain.stdout)
@@ -242,6 +243,7 @@ class CliTests(unittest.TestCase):
         self.assertIn('[run_command: {"CommandLine": "grep glorpify"}]', tools.stdout)
         self.assertIn("[tool] utils.py: def glorpify", tools.stdout)
         self.assertIn("5 match(es)", tools.stdout)
+        self.assertIn("> [thinking] found it, so report\n  [assistant] glorpify is in utils", same_line.stdout)
 
     def test_thinking_is_searched_only_with_the_flag(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -874,6 +876,13 @@ class CliTests(unittest.TestCase):
             user([{"type": "tool_result", "tool_use_id": "t", "content": "probe output"},
                   {"type": "text", "text": "<system-reminder>probe reminder</system-reminder>"}]),
             user("<task-notification>\nprobe job finished\n</task-notification>"),
+            {"type": "api-request-blob", "sessionId": "0123abcd", "hash": "h", "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>probe instructions</system-reminder>"},
+                {"type": "text", "text": "turn one: run the probe"}]}},
+            {"type": "attachment", "timestamp": "2026-01-02T00:00:01Z",
+             "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "now a second probe"}},
+            {"type": "attachment", "timestamp": "2026-01-02T00:00:02Z",
+             "attachment": {"type": "queued_command", "commandMode": "prompt", "prompt": "a peer's probe", "isMeta": True}},
         ]
         with tempfile.TemporaryDirectory() as temporary:
             config_dir = Path(temporary)
@@ -882,11 +891,16 @@ class CliTests(unittest.TestCase):
             (project / "0123abcd-0000-0000-0000-000000000000.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
             turns = self.run_cli("search-clanker-history", "probe", "-t", "user", "--json", config_dir=config_dir, home=temporary)
             everything = self.run_cli("search-clanker-history", "probe", "-t", "user", "--tools", config_dir=config_dir, home=temporary)
+            since = self.run_cli("search-clanker-history", "probe", "--since", "2026-01-02T00:00:01Z", config_dir=config_dir, home=temporary)
 
         self.assertEqual(turns.returncode, 0, turns.stderr)
         texts = [json.loads(line)["text"] for line in turns.stdout.splitlines()]
-        self.assertEqual(texts, ["turn one: run the probe", "<task-notification>\nprobe job finished\n</task-notification>"])
-        self.assertIn("7 match(es)", everything.stdout)
+        self.assertEqual(texts, [
+            "turn one: run the probe", "<task-notification>\nprobe job finished\n</task-notification>", "now a second probe",
+        ])
+        self.assertIn("10 match(es)", everything.stdout)
+        self.assertIn("[user] now a second probe", since.stdout)
+        self.assertIn("1 match(es)", since.stdout)
 
     def test_since_skips_sessions_last_modified_earlier(self):
         with tempfile.TemporaryDirectory() as temporary:
