@@ -47,7 +47,7 @@ Two PyPI packages were tried on the same search.
 
 ## Prototype: persistent full-text index
 
-`prototypes/fts_index.py` indexes user and assistant text from Claude Code and Codex in an SQLite [FTS5](https://www.sqlite.org/fts5.html) table with the `trigram` tokenizer, which matches case-insensitive substrings. Each file records how far it has been indexed, so a rebuild reads only appended bytes. Each message row stores its file and byte offset, so `-A`/`-B` context can reuse the existing seek-based reader.
+A prototype, since removed, indexed user and assistant text from Claude Code and Codex in an SQLite [FTS5](https://www.sqlite.org/fts5.html) table with the `trigram` tokenizer, which matches case-insensitive substrings. Each file recorded how far it had been indexed, so a rebuild read only appended bytes. Each message row stored its file and byte offset, so `-A`/`-B` context could reuse the existing seek-based reader.
 
 Measured on the 15 GB of history on this host:
 
