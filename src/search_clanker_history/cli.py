@@ -909,8 +909,8 @@ def _keep_codex(line, extra):
 
 # Bytes of history per scan, counting a compressed file as what it unpacks to. The first is small, so that a plain
 # search prints its first results soon and one for the newest matches can stop early. Each scan has to wait for its
-# largest file, so the next takes in twice as much, unless the lines that matched, which are held in memory,
-# already came to _BATCH_MATCHES.
+# largest file, so the next takes in twice as much, or eight times as much after one that matched nothing. They stop
+# growing when the lines that matched, which are held in memory, come to _BATCH_MATCHES.
 _BATCH_FIRST, _BATCH_NEWEST_FIRST = 512 << 20, 64 << 20
 _BATCH_MATCHES = 32 << 20
 _BATCH_FILES = 4096  # paths passed to one rg run
@@ -935,7 +935,7 @@ def _scan_hits(files, pattern, read, newest_first, keep=None, line_prefix=None):
                 i += 1
             lines = sorted((rank[path], offset, path, line) for path, offset, line in _scan(pattern, list(rank), keep, line_prefix))
             if sum(len(line) for *_, line in lines) < _BATCH_MATCHES:
-                limit *= 2
+                limit *= 2 if lines else 8
             yield (hit for _, offset, path, line in lines for hit in read(path, offset, line)), files[i][0] if i < len(files) else None
 
     if newest_first:
