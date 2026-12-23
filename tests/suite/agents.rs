@@ -178,8 +178,7 @@ fn codex_compressed_rollouts() {
     home.search(&[".", "-s", "019ff954-f14e"]).count(1);
     home.search(&["glorbish", "-P", "demo"]).count(0);
     home.write(&old, "not compressed");
-    let found = home.search(&["glorbish"]);
-    found.says(0, "cannot read 1 session(s), such as").count(1);
+    home.sch(&["glorbish"]).says(0, "cannot read 1 session(s), such as").count(1);
 }
 
 #[test]

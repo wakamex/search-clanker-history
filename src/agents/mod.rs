@@ -20,6 +20,7 @@ use rusqlite::{Connection, OpenFlags, Row};
 use sonic_rs::{Deserializer, JsonContainerTrait, JsonValueTrait, Value};
 use std::borrow::Cow;
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -79,8 +80,17 @@ pub struct Session {
     pub size: u64,
     pub project: String,
     pub id: String,
-    /// Its number in the index, if its entries are read from there.
-    pub stored: Option<i64>,
+    /// Where its entries are in the index, if they are read from there.
+    pub stored: Option<Stored>,
+    /// Whether the history no longer has it, so that only the index does.
+    pub gone: bool,
+}
+
+/// A session's number in the index, and the pack that has the end of it, if that is known.
+#[derive(Clone, Copy)]
+pub struct Stored {
+    pub number: i64,
+    pub pack: Option<i64>,
 }
 
 /// Which of a session's records to read.
@@ -105,6 +115,7 @@ impl Session {
             project: String::new(),
             id: String::new(),
             stored: None,
+            gone: false,
         })
     }
 
@@ -129,7 +140,7 @@ impl Session {
 }
 
 /// Who an entry is from, and what kind of entry it is.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Label {
     User,
@@ -162,6 +173,8 @@ pub struct Entry<'a> {
     pub input: Cow<'a, str>,
     /// Its line in a chat log.
     pub line: usize,
+    /// Whether its session no longer has it, so that only the index does.
+    pub gone: bool,
 }
 
 pub type Visit<'a> = &'a mut dyn FnMut(Entry);
@@ -173,7 +186,21 @@ impl<'a> Entry<'a> {
         role: Label,
         text: impl Into<Cow<'a, str>>,
     ) -> Entry<'a> {
-        Entry { time, kind, role, text: text.into(), input: Cow::Borrowed(""), line: 0 }
+        let input = Cow::Borrowed("");
+        Entry { time, kind, role, text: text.into(), input, line: 0, gone: false }
+    }
+
+    pub fn into_owned(self) -> Entry<'static> {
+        let Entry { time, kind, role, text, input, line, gone } = self;
+        let (text, input) = (text.into_owned().into(), input.into_owned().into());
+        Entry { time, kind, role, text, input, line, gone }
+    }
+
+    /// The same for entries that a session cannot be told apart by.
+    pub fn hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.time, self.kind, self.role, &self.text, &self.input).hash(&mut hasher);
+        hasher.finish()
     }
 
     fn user(time: Option<i64>, text: impl Into<Cow<'a, str>>) -> Entry<'a> {
@@ -313,7 +340,7 @@ pub fn variable(name: &str, default: impl FnOnce() -> PathBuf) -> PathBuf {
     std::env::var_os(name).filter(|value| !value.is_empty()).map_or_else(default, PathBuf::from)
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     variable("XDG_DATA_HOME", || home().join(".local/share"))
 }
 
@@ -421,6 +448,7 @@ fn rows(agent: &'static Agent, query: &str) -> Result<Vec<Session>> {
             project: project_name(&project),
             id,
             stored: None,
+            gone: false,
         })
     };
     Ok(database.prepare(query)?.query_map([], session)?.collect::<rusqlite::Result<_>>()?)

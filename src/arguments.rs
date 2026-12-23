@@ -30,9 +30,10 @@ pub struct Arguments {
     /// every agent with history, or 'reset' for the package's own default
     #[arg(long, value_name = "AGENT", num_args = 0.., value_parser = default_agent_parser())]
     pub default_agents: Option<Vec<String>>,
-    /// 'on' keeps a copy of every session, tool output included, and searches that instead of the
-    /// history itself, which is faster on a large history; each search updates the copy first.
-    /// 'off' deletes it. Without a value, show which is set
+    /// 'on' makes a copy of every session, tool output included, and searches that instead of the
+    /// history itself, which is faster on a large history. Each search first adds what is new, and
+    /// what is later deleted from the history stays in the copy. 'off' stops using it and leaves
+    /// it where it is. Without a value, show which is set
     #[arg(long, value_name = "on|off|status", num_args = 0..=1, default_missing_value = "status")]
     #[arg(value_parser = ["on", "off", "status"])]
     pub index: Option<String>,

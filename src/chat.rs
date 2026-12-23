@@ -29,6 +29,7 @@ pub fn log(path: &Path) -> Session {
         project: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         id: String::new(),
         stored: None,
+        gone: false,
     }
 }
 

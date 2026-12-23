@@ -6,6 +6,7 @@ use crate::search::{Hit, Message};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use serde::Serialize;
 use std::io::{self, BufWriter, IsTerminal, StdoutLock, Write};
+use std::ops::Not;
 
 const DIM: &str = "2";
 const RED: &str = "1;31";
@@ -36,6 +37,9 @@ struct JsonHit<'a> {
     message: JsonMessage<'a>,
     before: Vec<JsonMessage<'a>>,
     after: Vec<JsonMessage<'a>>,
+    /// Only shown if so: because the session was deleted, or this message in it was edited.
+    #[serde(skip_serializing_if = "Not::not")]
+    only_in_index: bool,
 }
 
 #[derive(Serialize)]
@@ -98,6 +102,7 @@ impl Printer<'_> {
             message: JsonMessage::from(&hit.message),
             before: hit.before.iter().map(JsonMessage::from).collect(),
             after: hit.after.iter().map(JsonMessage::from).collect(),
+            only_in_index: hit.gone,
         };
         writeln!(self.out, "{}", sonic_rs::to_string(&line)?)
     }
@@ -112,10 +117,11 @@ impl Printer<'_> {
         );
         let header = match hit.line {
             0 => format!(
-                "── {time} | {} | {} | session:{} ──",
+                "── {time} | {} | {} | session:{}{} ──",
                 session.agent.name,
                 session.project,
-                start(&session.id, 8)
+                start(&session.id, 8),
+                if hit.gone { " | only in the index" } else { "" }
             ),
             line => format!("── {time} | {}:{line} ──", session.project),
         };

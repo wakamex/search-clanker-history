@@ -1,7 +1,7 @@
 //! Checks of the readers as a whole.
 
 use crate::agents::AGENTS;
-use crate::index::FORMAT;
+use crate::index::READERS;
 use crate::pattern::Pattern;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -104,9 +104,9 @@ fn a_pattern_has_words() {
     }
 }
 
-/// An index keeps the entries that the readers gave when it was made, until the format is raised.
+/// An index keeps the entries that the readers gave, until their version is raised.
 #[test]
-fn a_change_to_the_readers_raises_the_index_format() {
+fn a_change_to_the_readers_raises_their_version() {
     let readers = [
         include_str!("agents/mod.rs"),
         include_str!("agents/antigravity.rs"),
@@ -123,8 +123,8 @@ fn a_change_to_the_readers_raises_the_index_format() {
     ];
     let hash = Sha256::digest(readers.concat());
     assert_eq!(
-        (FORMAT, format!("{:02x}{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2], hash[3])),
-        (2, "a97cf324".into()),
-        "if this change alters which entries a session has, raise FORMAT; then update both values"
+        (READERS, format!("{:02x}{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2], hash[3])),
+        (1, "a023a61a".into()),
+        "if this change alters which entries a session has, raise READERS; then update both values"
     );
 }

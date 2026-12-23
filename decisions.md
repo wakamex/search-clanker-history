@@ -46,7 +46,7 @@ The home directories and session locations above follow the [agent spec sheet](h
 10. SQLite files are opened read-only. A database that cannot be read prints a warning and the search continues with the other agents.
 11. Reasoning is hidden unless `--thinking` is given, as tool entries are hidden unless `--tools` is given, and is labelled `[thinking]`. It is read where the history keeps it as text: Claude thinking blocks, Codex reasoning summaries (the rest of Codex reasoning is encrypted), OpenCode reasoning parts, the Hermes `reasoning` column where the database has one, and Antigravity thoughts.
 12. Results come agent by agent and session by session, the session that changed longest ago first; `-n N` returns the N newest matches by message time, still printed oldest first.
-13. An index is available and off by default: `--index on` builds it and saves the setting. [index-design.md](index-design.md) has the design, the reasons, and the measurements.
+13. An index is available and off by default: `--index on` builds it and saves the setting. It keeps what is later deleted from the history, and nothing but its owner deletes it. [index-design.md](index-design.md) has the design, the reasons, and the measurements.
 
 ## Verification
 

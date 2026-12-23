@@ -1,10 +1,10 @@
 //! Finds the entries that a search asks for in the sessions of every agent.
 
 use crate::agents::{Entry, Label, Part, Session};
-use crate::index::Reader;
+use crate::index::{Reader, parts};
 use crate::parallel::in_parallel;
 use crate::pattern::Pattern;
-use anyhow::Result;
+use anyhow::{Error, Result};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
@@ -37,6 +37,8 @@ pub struct Hit<'s> {
     pub message: Message,
     pub before: Vec<Message>,
     pub after: Vec<Message>,
+    /// Whether the history no longer has it, so that only the index does.
+    pub gone: bool,
 }
 
 impl From<&Entry<'_>> for Message {
@@ -69,7 +71,7 @@ impl Query {
     fn search<'s>(
         &self,
         session: &'s Session,
-        reader: &mut Option<Reader>,
+        reader: &mut Reader,
         limit: usize,
         newer_than: i64,
     ) -> Result<Vec<Hit<'s>>> {
@@ -90,6 +92,7 @@ impl Query {
                     message: Message::from(&entry),
                     before,
                     after: Vec::new(),
+                    gone: session.gone || entry.gone,
                 });
             }
             while hits.get(open).is_some_and(|hit| hit.after.len() == self.after) {
@@ -108,14 +111,7 @@ impl Query {
             }
         };
         match session.stored {
-            Some(number) => {
-                if reader.is_none() {
-                    *reader = Some(Reader::open()?);
-                }
-                reader
-                    .as_mut()
-                    .map_or(Ok(()), |reader| reader.read(number, self.tools, &mut visit))?;
-            }
+            Some(stored) => reader.read(stored.number, 0, &mut visit)?,
             None => {
                 let mut part = Part { from: 0, containing: self.pattern.words.as_ref() };
                 if self.before + self.after > 0 && part.containing.is_some() {
@@ -138,17 +134,20 @@ impl Query {
     /// Gives every match, session by session in their order.
     pub fn all<'s>(&self, sessions: &'s [Session], mut found: impl FnMut(Hit<'s>)) {
         let (mut unread, mut waiting, mut next) = (Unread::default(), BTreeMap::new(), 0);
-        let search = |reader: &mut _, (i, session)| {
-            (i, session, self.search(session, reader, usize::MAX, i64::MIN))
+        let search = |reader: &mut _, (i, part): (usize, &'s [Session])| {
+            let search = |session| (session, self.search(session, reader, usize::MAX, i64::MIN));
+            (i, part.iter().map(search).collect::<Vec<_>>())
         };
         in_parallel(
-            sessions.iter().enumerate(),
-            || None,
+            parts(sessions).into_iter().enumerate(),
+            || Reader::new(self.tools),
             search,
-            |(i, session, hits)| {
-                waiting.insert(i, unread.check(session, hits));
-                while let Some(hits) = waiting.remove(&next) {
-                    hits.into_iter().for_each(&mut found);
+            |(i, results)| {
+                waiting.insert(i, results);
+                while let Some(results) = waiting.remove(&next) {
+                    for (session, hits) in results {
+                        unread.check(session, hits).into_iter().for_each(&mut found);
+                    }
                     next += 1;
                 }
             },
@@ -158,23 +157,28 @@ impl Query {
 
     /// The newest matches, the oldest of them first.
     pub fn newest<'s>(&self, sessions: &'s [Session], limit: usize) -> Vec<Hit<'s>> {
-        let mut newest_first: Vec<&Session> = sessions.iter().collect();
-        newest_first.sort_by_key(|session| Reverse(session.time));
+        let newest = |part: &&[Session]| part.iter().map(|session| session.time).max();
+        let mut newest_first = parts(sessions);
+        newest_first.sort_by_key(|part| Reverse(newest(part)));
         let (mut unread, mut hits) = (Unread::default(), Vec::new());
         // Once there are enough matches, older ones than the oldest of them are not needed.
         let bar = AtomicI64::new(i64::MIN);
-        let candidates = newest_first
-            .into_iter()
-            .take_while(|session| session.time >= bar.load(Ordering::Relaxed));
-        let search = |reader: &mut _, session| {
-            (session, self.search(session, reader, limit, bar.load(Ordering::Relaxed)))
+        let bar_now = || bar.load(Ordering::Relaxed);
+        let candidates =
+            newest_first.into_iter().take_while(|part| newest(part) >= Some(bar_now()));
+        let search = |reader: &mut _, part: &'s [Session]| {
+            let candidates = part.iter().rev().filter(|session| session.time >= bar_now());
+            let search = |session| (session, self.search(session, reader, limit, bar_now()));
+            candidates.map(search).collect::<Vec<_>>()
         };
         in_parallel(
             candidates,
-            || None,
+            || Reader::new(self.tools),
             search,
-            |(session, found)| {
-                hits.extend(unread.check(session, found));
+            |results| {
+                for (session, found) in results {
+                    hits.extend(unread.check(session, found));
+                }
                 keep_newest(&mut hits, limit);
                 if hits.len() == limit {
                     bar.store(
@@ -201,23 +205,28 @@ fn keep_newest(hits: &mut Vec<Hit>, limit: usize) {
 
 /// Which sessions could not be read, and why.
 #[derive(Default)]
-struct Unread(Vec<String>);
+pub struct Unread(Vec<String>);
 
 impl Unread {
     /// The hits, or none if the session could not be read.
     fn check<'s>(&mut self, session: &Session, hits: Result<Vec<Hit<'s>>>) -> Vec<Hit<'s>> {
         hits.unwrap_or_else(|error| {
-            let deleted = error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == ErrorKind::NotFound);
-            if !deleted {
-                self.0.push(format!("{}: {error}", session.key));
-            }
+            self.add(session, &error);
             Vec::new()
         })
     }
 
-    fn report(&self) {
+    /// Adds a session, unless it was deleted since it was listed.
+    pub fn add(&mut self, session: &Session, error: &Error) {
+        let deleted = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == ErrorKind::NotFound);
+        if !deleted {
+            self.0.push(format!("{}: {error}", session.key));
+        }
+    }
+
+    pub fn report(&self) {
         if let Some(example) = self.0.first() {
             crate::warn(format!("cannot read {} session(s), such as {example}", self.0.len()));
         }

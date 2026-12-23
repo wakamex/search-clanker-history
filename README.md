@@ -81,7 +81,7 @@ The pattern is a regular expression, as Python and Perl have them, with lookarou
 | `-i`, `--ignore-case` | Accepted for grep users; matching is always case-insensitive |
 | `--since TIME` | Only messages at/after TIME (ISO 8601 or relative: `30m`, `2h`, `1d`, `1w`). A time without an offset is local time, the same clock result headers show |
 | `--after PATTERN` | Start at the most recent message matching PATTERN and show the messages from it on. PATTERN for the search itself may then be left out to show every message. `-p`, `-s`, `--since`, and `--until` narrow which message it starts at; `-t` applies only to the messages shown |
-| `--json` | One JSON object per line for each match: `time`, `agent`, `project`, `session` (full id), `kind`, `role`, the whole `text`, and the `before` and `after` context messages |
+| `--json` | One JSON object per line for each match: `time`, `agent`, `project`, `session` (full id), `kind`, `role`, the whole `text`, the `before` and `after` context messages, and `only_in_index` if the history no longer has it (see Index) |
 | `--until TIME` | Only messages at/before TIME (same formats as `--since`) |
 | `-n`, `--limit N` | Only the N most recent matches, by the time of each message (printed oldest first). Reads the newest files first and stops when no older file can hold a newer match |
 | `--tools` | Include tool calls and their output (hidden by default). A call is found by anything in its input, of which the result shows the start |
@@ -146,15 +146,19 @@ sch "^Ann Lee:.*deadline" --file chat.txt -B 1 -A 1
 
 ## Index
 
-On a large history, `sch --index on` makes searches much faster. It makes a second copy of the history that is quick to search, and from then on searches read this copy. Every search first adds what is new and removes what was deleted, so the results are the same as without it. Nothing runs in the background.
+On a large history, `sch --index on` makes searches much faster. It makes a compressed copy of the history that is quick to search, and from then on searches read this copy. Every search first adds what is new, so it finds everything that it would find without the index. Nothing runs in the background.
+
+The index also keeps what is later deleted from the history. Sessions that you or an agent deleted are still found, and so is text that was edited or removed in a session. Such results say `only in the index`, and have `"only_in_index": true` with `--json`.
 
 ```bash
 sch --index on     # make the index and search it from now on
 sch --index        # show whether it is on, how large it is, and where
-sch --index off    # delete it
+sch --index off    # search the history itself again, and leave the index where it is
 ```
 
-It is off by default because it is a second copy of your conversations, with everything that tools printed, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 2 GB, and 20 to 90 seconds to make, depending on how busy the machine is. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
+It is off by default because it is a second copy of your conversations, with everything that tools printed, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 1 GB, and 20 to 40 seconds to make, depending on how busy the machine is. The folder is `~/.local/share/search-history` (under `$XDG_DATA_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
+
+Back the folder up, because in time it has sessions that are nowhere else. If you remove a password from a session, the index still has it. Only deleting the folder removes it, along with everything else that only the index has.
 
 Searches with `--file` do not use the index, because it has no chat logs. See [index-design.md](https://github.com/wakamex/search-clanker-history/blob/main/index-design.md) for how it works, why it is optional, and the measurements.
 
@@ -164,10 +168,10 @@ These searches ran on 20 GB of history from 12 agents, on a busy machine with 16
 
 | Search | Time | With the index |
 |--------|------|----------------|
-| `sch deadline`, a word with 1,579 matches | 9.2 s | 0.43 s |
-| `sch deadline -n 20`, its 20 newest matches | 2.3 s | 0.09 s |
-| `sch deadline --since 1d` | 1.5 s | 0.08 s |
-| `sch frobnicate --tools`, a word that is almost nowhere, in tool output too | 9.2 s | 0.93 s |
+| `sch deadline`, a word with about 1,600 matches | 6.1 s | 0.15 s |
+| `sch deadline -n 20`, its 20 newest matches | 1.5 s | 0.07 s |
+| `sch deadline --since 1d` | 1.4 s | 0.06 s |
+| `sch frobnicate --tools`, a word that is almost nowhere, in tool output too | 5.9 s | 0.93 s |
 
 On 1.4 GB of Claude Code history, `sch deadline` takes 0.14 seconds without the index and 0.02 with it.
 

@@ -5,6 +5,7 @@ mod arguments;
 mod chat;
 mod index;
 mod output;
+mod pack;
 mod parallel;
 mod pattern;
 mod search;
@@ -123,33 +124,27 @@ fn set_default_agents(names: &[String], package: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Makes the index and uses it from now on, deletes it and stops, or only shows which it is.
+/// Makes the index, or brings it up to date, and uses it from now on; stops using it; or only shows
+/// which it is.
 fn set_index(value: &str, package: Option<&str>, started: Instant) -> Result<()> {
     let mut settings = Settings::read();
     let folder = index::folder().display().to_string();
     if value == "on" {
-        let made = index::delete().and_then(|()| {
-            let (mut agents, listed) = (with_history(settings.default_agents(package).0), now());
-            let mut sessions = list(&mut agents);
-            index::update(&agents, &mut sessions, listed)
-        });
-        if made.is_err() {
-            let _ = index::delete(); // what there is of it
-        }
-        made.with_context(|| format!("cannot build the index in {folder}"))?;
+        let (agents, listed) = (with_history(settings.default_agents(package).0, &settings), now());
+        index::update(&agents, &mut list(&agents), listed)
+            .with_context(|| format!("cannot build the index in {folder}"))?;
         settings.save("index", json!(true))?;
     } else if value == "off" {
-        // Before deleting it, or a search that starts in between would make it again.
         settings.save("index", json!(false))?;
-        index::delete().with_context(|| format!("cannot delete the index in {folder}"))?;
     }
     println!("index: {}", if settings.index() == Some(true) { "on" } else { "off" });
     if let Some((sessions, bytes)) = index::size() {
-        let time = match value {
-            "on" => format!(", made in {:.1} seconds", started.elapsed().as_secs_f64()),
+        let more = match value {
+            "on" => format!(", after {:.1} seconds", started.elapsed().as_secs_f64()),
+            "off" => ", which stay in its folder".into(),
             _ => String::new(),
         };
-        println!("sessions: {}, in {:.1} MB{time}", grouped(sessions), bytes as f64 / 1e6);
+        println!("sessions: {}, in {:.1} MB{more}", grouped(sessions), bytes as f64 / 1e6);
     }
     println!("index folder: {folder}");
     println!("settings file: {}", settings::path().display());
@@ -162,10 +157,15 @@ fn agents_named(names: &[String]) -> Vec<&'static Agent> {
     names.iter().filter(|name| seen.insert(*name)).filter_map(|name| agent(name)).collect()
 }
 
-/// Those of the agents, or of all of them, whose history is on this machine.
-fn with_history(agents: Option<Vec<&'static Agent>>) -> Vec<&'static Agent> {
-    let agents = agents.unwrap_or_else(|| AGENTS.to_vec());
-    agents.into_iter().filter(|agent| agent.has_history()).collect()
+/// Those of the agents, or of all of them, whose history is on this machine, if only in the index.
+fn with_history(agents: Option<Vec<&'static Agent>>, settings: &Settings) -> Vec<&'static Agent> {
+    let mut agents = agents.unwrap_or_else(|| AGENTS.to_vec());
+    let indexed = match settings.index() {
+        Some(true) => index::agents().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    agents.retain(|agent| agent.has_history() || indexed.iter().any(|name| name == agent.name));
+    agents
 }
 
 /// The agents to search, and what to say when nothing is found, if the default leaves some out.
@@ -174,19 +174,20 @@ fn agents_to_search(
     settings: &Settings,
     package: Option<&str>,
 ) -> Result<(Vec<&'static Agent>, Option<String>)> {
+    let is_in = |agent: &Agent, agents: &[&Agent]| agents.iter().any(|it| it.name == agent.name);
     if !names.is_empty() {
-        let (agents, missing): (Vec<_>, Vec<_>) =
-            agents_named(names).into_iter().partition(|agent| agent.has_history());
+        let mut missing = agents_named(names);
+        let agents = with_history(Some(missing.clone()), settings);
+        missing.retain(|agent| !is_in(agent, &agents));
         if !missing.is_empty() {
             bail!("no {} history found", self::names(&missing, |agent| agent.name));
         }
         return Ok((agents, None));
     }
     let (defaults, source) = settings.default_agents(package);
-    let agents = with_history(defaults.clone());
-    let mut others = with_history(None);
-    others
-        .retain(|other| defaults.is_some() && !agents.iter().any(|agent| agent.name == other.name));
+    let agents = with_history(defaults.clone(), settings);
+    let mut others = with_history(None, settings);
+    others.retain(|other| defaults.is_some() && !is_in(other, &agents));
     let hint = (!others.is_empty()).then(|| {
         let (others, command) = (self::names(&others, |agent| agent.label), command());
         format!(
@@ -202,39 +203,44 @@ fn agents_to_search(
     Ok((agents, hint))
 }
 
-/// The agents' sessions: agent by agent, and each one's oldest first. An agent whose history cannot
-/// be read is removed from the list, with a warning.
-fn list(agents: &mut Vec<&'static Agent>) -> Vec<Session> {
-    let lists: Vec<_> = agents.par_iter().map(|agent| (agent.list)()).collect();
-    let (mut readable, mut sessions) = (Vec::new(), Vec::new());
+/// The sessions that the agents' history has now, in order. There is a warning for an agent whose
+/// history cannot be read.
+fn list(agents: &[&'static Agent]) -> Vec<Session> {
+    // Without history here, there can still be some in the index.
+    let list =
+        |agent: &&'static Agent| if agent.has_history() { (agent.list)() } else { Ok(Vec::new()) };
+    let lists: Vec<_> = agents.par_iter().map(list).collect();
+    let mut sessions = Vec::new();
     for (agent, list) in agents.iter().zip(lists) {
-        match list {
-            Ok(mut list) => {
-                list.sort_by(|a, b| (a.time, &a.key).cmp(&(b.time, &b.key)));
-                sessions.append(&mut list);
-                readable.push(*agent);
-            }
-            Err(error) => {
-                let place = (agent.roots)().remove(0);
-                warn(format!("cannot read {} history at {}: {error}", agent.name, place.display()));
-            }
-        }
+        sessions.extend(list.unwrap_or_else(|error| {
+            let place = (agent.roots)().remove(0);
+            warn(format!("cannot read {} history at {}: {error}", agent.name, place.display()));
+            Vec::new()
+        }));
     }
-    *agents = readable;
+    order(&mut sessions, agents);
     sessions
 }
 
-/// The sessions of the agents' history, from the index if it is on.
-fn sessions_of(mut agents: Vec<&'static Agent>, settings: &Settings) -> Vec<Session> {
+/// Sorts sessions agent by agent, and each one's by when they last changed.
+fn order(sessions: &mut [Session], agents: &[&'static Agent]) {
+    let place = |session: &Session| agents.iter().position(|it| it.name == session.agent.name);
+    sessions.sort_by(|a, b| (place(a), a.time, &a.key).cmp(&(place(b), b.time, &b.key)));
+}
+
+/// The sessions of the agents' history, and with an index also those that only it still has.
+fn sessions_of(agents: &[&'static Agent], settings: &Settings) -> Vec<Session> {
     let listed = now();
-    let mut sessions = list(&mut agents);
-    if settings.index() == Some(true)
-        && let Err(error) = index::update(&agents, &mut sessions, listed)
-    {
-        warn(format!(
-            "the index cannot be updated, so what it does not have is read from the history: {error}"
-        ));
-        index::use_as_it_is(&agents, &mut sessions, listed);
+    let mut sessions = list(agents);
+    if settings.index() == Some(true) {
+        if let Err(error) = index::update(agents, &mut sessions, listed) {
+            warn(format!(
+                "the index cannot be updated, so what it does not have is read from the history: \
+                 {error}"
+            ));
+            index::use_as_it_is(agents, &mut sessions, listed);
+        }
+        order(&mut sessions, agents);
     }
     sessions
 }
@@ -274,7 +280,7 @@ fn search(arguments: Arguments, package: Option<&str>, started: Instant) -> Resu
     let settings = Settings::read();
     let (mut sessions, hint) = if arguments.file.is_empty() {
         let (agents, hint) = agents_to_search(&arguments.agent, &settings, package)?;
-        (sessions_of(agents, &settings), hint)
+        (sessions_of(&agents, &settings), hint)
     } else {
         (chat_logs(&arguments)?, None)
     };

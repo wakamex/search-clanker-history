@@ -90,7 +90,7 @@ impl Home {
         let found = self.run(SCH, arguments, variables);
         self.write("indexed/search-history/config.json", r#"{"index": true}"#);
         let folder = self.path("indexed").to_string_lossy().into_owned();
-        let index = [("XDG_CONFIG_HOME", &*folder), ("XDG_CACHE_HOME", &*folder)];
+        let index = [("XDG_CONFIG_HOME", &*folder)];
         assert_eq!(self.run(SCH, arguments, &[variables, &index].concat()), found, "{arguments:?}");
         found
     }
