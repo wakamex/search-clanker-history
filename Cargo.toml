@@ -1,0 +1,34 @@
+[package]
+name = "search-clanker-history"
+version = "0.3.3"
+edition = "2024"
+rust-version = "1.89"
+description = "Search across Claude Code, Codex, OpenCode, Hermes, Antigravity, Gemini CLI, Zcode, Grok Build, Devin CLI, DeepSeek Harness, Cursor and Muse Code session history"
+license = "MIT"
+repository = "https://github.com/wakamex/search-clanker-history"
+readme = false # each package has its own
+include = ["/src", "/tests", "/LICENSE", "/THIRD_PARTY_LICENSES.txt"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+fancy-regex = "0.22"
+jiff = "1.1"
+num_cpus = "1"
+rayon = "1"
+regex = "1"
+regex-syntax = "0.8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+sonic-rs = "0.5"
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+toml = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

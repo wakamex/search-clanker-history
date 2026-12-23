@@ -1,21 +1,39 @@
 # Packages and releases
 
-`search-clanker-history` is the only codebase. `search-claude-history` and `search-codex-history` are wrapper packages that `build_wrappers.py` generates from it at release time. A wrapper is metadata only: it depends on the same version of `search-clanker-history`, installs one command named after itself that starts the same entry point, and declares its default agent as an entry point in the `search_clanker_history.default_agents` group. The core reads that metadata (it imports nothing from it) to find the default scope, so an old release of `search-claude-history` that has no such entry point does not narrow anything. A saved `--default-agents` choice, kept in `~/.config/search-history/config.json`, overrides that default, and `--agent` overrides both for one search.
+One program is published as three packages on [PyPI](https://pypi.org/): `search-clanker-history`, `search-claude-history` and `search-codex-history`. Each package has one command, which is named after it. The commands differ only in the agents they search by default: every agent, Claude Code, or Codex. They are `src/main.rs` and the two files in `src/bin/`, which start the same library with another default. A choice saved with `--default-agents`, kept in `~/.config/search-history/config.json`, overrides the default of all three, and `--agent` overrides both for one search.
 
-No package installs the short command `sch`: each package has exactly one command, and its name is unique, so any mix of the packages can be installed together, as separate tools or in one environment, and removing one package never removes a file another package owns. Users who want `sch` make it an alias. If two of the packages share an environment, the default follows the installed wrappers' metadata, whichever command runs.
+No package installs the short command `sch`. Every command name is unique to its package, so any mix of the packages can be installed together, as separate tools or in one environment, and removing one package never removes a file another package owns. Users who want `sch` make it an alias.
+
+[maturin](https://www.maturin.rs/) builds the packages, from the root `pyproject.toml` and those in `packages/`:
 
 ```bash
-uv --no-config run --locked python build_wrappers.py                  # both wrappers into dist-wrappers/
-uv --no-config run --locked python build_wrappers.py out search-codex-history   # one wrapper into out/
-cd dist-wrappers/search-codex-history && uv --no-config build --no-sources
+uvx maturin build --release --locked                                              # search-clanker-history
+(cd packages/search-codex-history && uvx maturin build --release --locked)
 ```
 
-To add a wrapper, add it to `WRAPPERS` in `build_wrappers.py`; the core needs no change. `tests/test_wrappers.py` generates the wrappers and checks that they are metadata only, and that the default scope follows the installed wrappers' metadata, the saved setting, and `--agent`.
+To add a package for another agent, add its command to `src/bin/`, a folder to `packages/`, and its name to `.github/workflows/packages.yml`, and set up trusted publishing for it on PyPI.
+
+## Version
+
+The version is in `Cargo.toml`, and the packages in `packages/` take it from there. The root `pyproject.toml` has it too, for tools that look for a Python package's version, and a test fails if the two differ.
+
+## Licenses of the libraries
+
+The program contains the libraries that `Cargo.lock` lists, and `THIRD_PARTY_LICENSES.txt`, which is in every package, has their licenses. A test fails when it names a version that is no longer in `Cargo.lock`. [cargo-about](https://github.com/EmbarkStudios/cargo-about) writes it again:
+
+```bash
+cargo about generate --locked -o THIRD_PARTY_LICENSES.txt about.hbs
+```
 
 ## Publishing
 
-A release tag publishes all three projects. `publish.yml` is the standard caller with one addition: after checkout it runs `build_wrappers.py`, then calls the shared `pypi-publish` action for the root package and once per wrapper with `working-directory: dist-wrappers/NAME`. The action verifies the tag against that package's version and the root release notes, builds it, and uploads with `--check-url`, so rerunning the workflow after a partial upload finishes the remaining packages and fails if a file with the same name differs. All three PyPI projects trust the `wakamex/search-clanker-history` repository, `publish.yml`, and the `pypi` environment. The uploads run core first, because the wrappers pin its exact version.
+A version tag publishes all three packages through `publish.yml`:
 
-A rerun of the failed job after a partial upload rebuilds every package, and a rebuilt file that differs from the uploaded one fails the job, so `build-system` pins `hatchling` to an exact version (in `pyproject.toml` and in the wrapper template in `build_wrappers.py`). With the same inputs two builds are byte-identical, so a rerun can come hours or days later. Bump the pin on purpose, and not between a run and its rerun.
+1. It checks that the tag is the version in `Cargo.toml` and that the release has notes.
+2. It runs the tests, and builds a wheel of each package for each platform and a source archive of each. Every wheel for a platform that GitHub has machines for is installed there and searched with.
+3. It uploads all files with [trusted publishing](https://docs.pypi.org/trusted-publishers/). The three PyPI projects trust the `wakamex/search-clanker-history` repository, `publish.yml`, and the `pypi` environment.
+4. It makes the GitHub release.
 
-All three projects take the version in the root `pyproject.toml`. If a release is yanked, yank all three projects' files together: an exact `==` pin still selects a yanked core, so yanking only the core leaves wrapper users on it.
+If the upload stops halfway, run the failed job again. It has the files that the first attempt had, and leaves out those that PyPI already has.
+
+To yank a release, yank it in all three projects, since they hold the same program.

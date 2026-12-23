@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.13,<2"]
+build-backend = "maturin"
+
+[project]
+name = "search-codex-history"
+dynamic = ["version"]
+description = "Search your Codex session history from the command line"
+readme = "README.md"
+keywords = ["codex", "openai", "session-history", "search", "ai-agents", "cli"]
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
+
+[project.urls]
+Homepage = "https://github.com/wakamex/search-clanker-history"
+Source = "https://github.com/wakamex/search-clanker-history"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "../../Cargo.toml"
+targets = [{ name = "search-codex-history", kind = "bin" }]

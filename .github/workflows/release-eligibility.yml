@@ -9,4 +9,4 @@ permissions:
 
 jobs:
   release-eligible:
-    uses: wakamex/release-actions/.github/workflows/python-validation.yml@stable
+    uses: ./.github/workflows/validation.yml

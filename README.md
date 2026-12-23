@@ -28,8 +28,6 @@ $ sch "git-log-list"
 2 match(es)
 ```
 
-Works out of the box, but fastest with [ripgrep](https://github.com/BurntSushi/ripgrep) installed, either on PATH or through the `ripgrep` extra.
-
 ## Install
 
 ```bash
@@ -40,21 +38,11 @@ uvx search-clanker-history "pattern"
 uv tool install search-clanker-history
 ```
 
-Optional extras for faster searches:
-
-```bash
-# hyperscan matches ripgrep speed without ripgrep installed
-uv tool install "search-clanker-history[hyperscan]"
-
-# Or bundle ripgrep itself (Linux x86_64 and macOS arm64 wheels), for machines without rg
-uv tool install "search-clanker-history[ripgrep]"
-```
-
-Requires [uv](https://docs.astral.sh/uv/getting-started/installation/). No system Python needed.
+Requires [uv](https://docs.astral.sh/uv/getting-started/installation/), and nothing else on Linux (x86-64 and ARM64 with glibc 2.28 or newer), macOS and Windows (x86-64). On other systems uv compiles the program, which needs [Rust](https://rust-lang.org/tools/install/) 1.89 or newer and a C compiler.
 
 ### Packages and commands
 
-`search-clanker-history` is the tool, and its command is `search-clanker-history`. `search-claude-history` and `search-codex-history` install the same tool with a different default, each under its own command: `search-claude-history` searches only Claude Code unless you say otherwise, and `search-codex-history` only Codex. Every command name is unique to its package, so any mix of the three can be installed side by side. The examples below write `sch` for the command; make it a shell alias for the one you installed, for example `alias sch=search-clanker-history`.
+`search-clanker-history` is the tool, and its command is `search-clanker-history`. `search-claude-history` and `search-codex-history` are the same program with a different default, each under its own command: `search-claude-history` searches only Claude Code unless you say otherwise, and `search-codex-history` only Codex. Every command name is unique to its package, so any mix of the three can be installed side by side. The examples below write `sch` for the command; make it a shell alias for the one you installed, for example `alias sch=search-clanker-history`.
 
 Change what a plain search covers at any time, with no reinstall:
 
@@ -67,7 +55,7 @@ sch --default-agents reset           # back to the package's own default
 
 The choice is saved in `~/.config/search-history/config.json` (under `$XDG_CONFIG_HOME` when that is set, and in `%APPDATA%\search-history\config.json` on Windows) and shared by every package. `--agent` overrides it for a single search. When the default hides history from other agents, the command says so after a search that finds nothing, and `--version` shows which package is running and where the default comes from.
 
-Already have `search-claude-history` from before? `uv tool upgrade search-claude-history` keeps searching only Claude Code, and `search-claude-history --default-agents all` adds the other agents. The short command `sch` is no longer installed, so use the long name or an alias. The `search_claude_history` Python module no longer contains code, since the code now lives in `search_clanker_history`.
+Already have `search-claude-history` from before? `uv tool upgrade search-claude-history` keeps searching only Claude Code, and `search-claude-history --default-agents all` adds the other agents. The short command `sch` is no longer installed, so use the long name or an alias. None of the packages has a Python module.
 
 ## Usage
 
@@ -75,12 +63,14 @@ Already have `search-claude-history` from before? `uv tool upgrade search-claude
 sch <pattern> [options]
 ```
 
+The pattern is a regular expression, as Python and Perl have them, with lookarounds and backreferences ([fancy-regex](https://docs.rs/fancy-regex/latest/fancy_regex/#syntax) has the details). It always ignores case, and `.` also matches line breaks. One that is not valid, such as `foo(`, is searched as plain text.
+
 | Flag | Description |
 |------|-------------|
 | `--agent AGENT` | Search one agent's history: `claude`, `codex`, `opencode`, `hermes`, `antigravity`, `gemini`, `zcode`, `grok`, `devin`, `dsh`, `cursor`, or `muse`. Repeat the flag to search several. Overrides the default agents for this search |
 | `--file PATH` | Search a chat log instead of agent history (repeatable). See Chat logs below |
 | `--default-agents [AGENT ...]` | Show or save the agents searched by default (see Packages) |
-| `--index [on\|off]` | Turn the index of messages on or off, or show whether it is on (see Index) |
+| `--index [on\|off]` | Turn the index on or off, or show whether it is on (see Index) |
 | `-p`, `--project` | Filter to a project (substring match on dir name) |
 | `-P`, `--exclude-project TEXT` | Leave out projects whose name contains TEXT, ignoring case (repeatable), such as `-P nvme-claude-tmp` for scratch directories |
 | `-s`, `--session ID` | Only the session whose id starts with ID, such as the 8 characters a result header shows |
@@ -94,7 +84,7 @@ sch <pattern> [options]
 | `--json` | One JSON object per line for each match: `time`, `agent`, `project`, `session` (full id), `kind`, `role`, the whole `text`, and the `before` and `after` context messages |
 | `--until TIME` | Only messages at/before TIME (same formats as `--since`) |
 | `-n`, `--limit N` | Only the N most recent matches, by the time of each message (printed oldest first). Reads the newest files first and stops when no older file can hold a newer match |
-| `--tools` | Include tool_use/tool_result messages (hidden by default) |
+| `--tools` | Include tool calls and their output (hidden by default). A call is found by anything in its input, of which the result shows the start |
 | `--thinking` | Include the agents' reasoning, shown as `[thinking]`, where their history keeps it as text (hidden by default) |
 | `--no-color` | Disable colored output |
 
@@ -135,7 +125,7 @@ Every agent is reduced to user messages, assistant messages, and tool calls and 
 
 Databases are opened read-only.
 
-Grok Build and Cursor record no time for each message, so every message takes its session's start time, and `--since`, `--until`, and `--after` work per session for them. DeepSeek Harness sessions and the older Codex sessions are compressed, and need Python 3.14 or the `zstd` command; without either, a search says how many sessions it left out. Devin keeps every version of a conversation, so a message repeated in a later version is shown once. Cursor stores reasoning redacted, so `--thinking` finds none there. Muse keeps its full reasoning encrypted, so `--thinking` finds its reasoning summaries.
+Grok Build and Cursor record no time for each message, so every message takes its session's start time, and `--since`, `--until`, and `--after` work per session for them. Devin keeps every version of a conversation, so a message repeated in a later version is shown once. Cursor stores reasoning redacted, so `--thinking` finds none there. Muse keeps its full reasoning encrypted, so `--thinking` finds its reasoning summaries.
 
 Reasoning is searchable only where the history keeps it as text. Claude Code thinking blocks are text unless the model returned them redacted. Codex stores reasoning encrypted and keeps a readable summary only for some models, so most Codex reasoning cannot be searched. OpenCode and Zcode reasoning parts, the Hermes `reasoning` column, Antigravity thoughts, and Gemini CLI thoughts are text.
 
@@ -156,33 +146,32 @@ sch "^Ann Lee:.*deadline" --file chat.txt -B 1 -A 1
 
 ## Index
 
-On a large history, `sch --index on` makes searches faster. It copies the messages of every session, without tool calls and their output, to a folder of its own, and from then on searches read the copy. Every search first adds what is new and removes what was deleted, so the results are the same as without it. Nothing runs in the background.
+On a large history, `sch --index on` makes searches much faster. It makes a second copy of the history that is quick to search, and from then on searches read this copy. Every search first adds what is new and removes what was deleted, so the results are the same as without it. Nothing runs in the background.
 
 ```bash
-sch --index on     # build the index and search it from now on
+sch --index on     # make the index and search it from now on
 sch --index        # show whether it is on, how large it is, and where
 sch --index off    # delete it
 ```
 
-It is off by default because it is a second copy of your conversations, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 0.57 GB and 15 to 30 seconds to build. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
+It is off by default because it is a second copy of your conversations, with everything that tools printed, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 1.9 GB, and 20 to 90 seconds to make, depending on how busy the machine is. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
 
-Searches with `--tools` or `--file` do not use the index, because it has neither tool output nor chat logs. See [index-design.md](https://github.com/wakamex/search-clanker-history/blob/main/index-design.md) for how it works, why it is optional, and the measurements.
+Searches with `--file` do not use the index, because it has no chat logs. See [index-design.md](https://github.com/wakamex/search-clanker-history/blob/main/index-design.md) for how it works, why it is optional, and the measurements.
 
 ## Performance
 
-Searches use the fastest available engine:
+These searches ran on 20 GB of history from 12 agents, on a busy machine with 16 cores:
 
-| Engine | 0.45 GB | Requires |
-|--------|---------|----------|
-| [ripgrep](https://github.com/BurntSushi/ripgrep) | 0.13s | `rg` on PATH |
-| [hyperscan](https://pypi.org/project/hyperscan/) | 0.15s | install with `[hyperscan]` extra |
-| stdlib (mmap + multiprocessing) | 0.64s | nothing |
+| Search | Time | With the index |
+|--------|------|----------------|
+| `sch deadline`, a word with 1,579 matches | 9.2 s | 0.43 s |
+| `sch deadline -n 20`, its 20 newest matches | 2.3 s | 0.09 s |
+| `sch deadline --since 1d` | 1.5 s | 0.08 s |
+| `sch frobnicate --tools`, a word that is almost nowhere, in tool output too | 9.2 s | 0.93 s |
 
-The tool uses whichever engine is available, in the order above.
+On 1.4 GB of Claude Code history, `sch deadline` takes 0.14 seconds without the index and 0.02 with it.
 
-On 20 GB of history from 12 agents, on a busy 32-core machine, a search for a common word took 16 seconds, or 6 for its 20 newest matches and 6 for the last day. With the index these took 0.6, 0.5 and 0.4 seconds. On 1.3 GB of history the same word took 0.33 seconds without the index and 0.15 with it.
-
-Tool output is the bulk of agent history, so ripgrep's matching lines are streamed and tool-only lines are dropped by a byte check before they are decoded or parsed. Rows of the SQLite histories are passed to ripgrep as well. `--since` skips files last modified before it, `-n` stops reading older files once no newer match can turn up, and `-A`/`-B` read only the lines around each match. See [performance.md](https://github.com/wakamex/search-clanker-history/blob/main/performance.md) for earlier measurements and the ideas considered.
+Without the index, `--since` and `-n` save the most time, because they leave out files that changed too long ago to matter.
 
 ## Claude Code Skill
 

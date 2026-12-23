@@ -1,0 +1,91 @@
+name: Packages
+
+# Builds every file of a release: a wheel for each platform and a source archive, for each of the
+# three packages. publish.yml uploads the ones that its own run built.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: ${{ matrix.package.name }} (${{ matrix.platform.os }}, ${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - { name: search-clanker-history, folder: . }
+          - { name: search-claude-history, folder: packages/search-claude-history }
+          - { name: search-codex-history, folder: packages/search-codex-history }
+        platform:
+          - { os: ubuntu-24.04, target: x86_64, runs: true }
+          - { os: ubuntu-24.04-arm, target: aarch64, runs: true }
+          - { os: macos-15, target: aarch64, runs: true }
+          - { os: macos-15, target: x86_64, runs: false }
+          - { os: windows-2025, target: x64, runs: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: false
+      - uses: PyO3/maturin-action@3e2bdf6ba6453a61e649744019b8a2d906c7eb38 # v1.51.0
+        with:
+          command: build
+          args: --release --locked --out dist
+          manylinux: "2_28"
+          target: ${{ matrix.platform.target }}
+          working-directory: ${{ matrix.package.folder }}
+      - name: Check the licenses in the wheel
+        shell: bash
+        working-directory: ${{ matrix.package.folder }}
+        run: |
+          unzip -p dist/*.whl '*/licenses/LICENSE' | grep "MIT License"
+          unzip -p dist/*.whl '*/licenses/THIRD_PARTY_LICENSES.txt' | grep "BSD 3-Clause"
+      - name: Search with the installed command
+        if: matrix.platform.runs
+        shell: bash
+        working-directory: ${{ matrix.package.folder }}
+        env:
+          NAME: ${{ matrix.package.name }}
+        run: |
+          uv tool install dist/*.whl
+          mkdir -p history/projects/-code-demo
+          echo '{"type":"user","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"the needle"}}' > history/projects/-code-demo/1.jsonl
+          export CLAUDE_CONFIG_DIR=history
+          command="$(uv tool dir --bin)/$NAME"
+          "$command" --version
+          "$command" --default-agents claude
+          "$command" needle | grep "the needle"
+          "$command" --index on
+          "$command" needle | grep "the needle"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.package.name }}-${{ matrix.platform.os }}-${{ matrix.platform.target }}
+          path: ${{ matrix.package.folder }}/dist/*.whl
+          if-no-files-found: error
+
+  # The source archives are for platforms without a wheel.
+  source:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          enable-cache: false
+      - run: |
+          for folder in . packages/*/; do
+            (cd "$folder" && uv --no-config build --sdist --out-dir "$GITHUB_WORKSPACE/dist")
+          done
+      - name: Build one of them
+        run: uv --no-config build --wheel --out-dir built dist/search_claude_history-*.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: source
+          path: dist/*.tar.gz
+          if-no-files-found: error

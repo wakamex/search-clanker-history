@@ -8,11 +8,22 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    uses: wakamex/release-actions/.github/workflows/python-validation.yml@stable
+  verify-tag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: wakamex/release-actions/verify-release-tag@stable
+        with:
+          version-command: cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version'
 
-  # One tag publishes search-clanker-history and the two wrapper packages generated from it by
-  # build_wrappers.py (see RELEASES.md).
+  validate:
+    needs: verify-tag
+    uses: ./.github/workflows/validation.yml
+
+  # Uploads the files of all three packages (see RELEASES.md). When this job runs again after it
+  # failed halfway, it has the same files, and skips those that PyPI already has.
   publish:
     needs: validate
     runs-on: ubuntu-24.04
@@ -21,22 +32,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           enable-cache: false
-      - name: Generate the wrapper packages
-        run: uv --no-config run --locked python build_wrappers.py dist-wrappers
-      - uses: wakamex/release-actions/pypi-publish@stable
-      # The wrappers pin this exact version of search-clanker-history, so it goes first. On the first
-      # release the two wrapper projects are new, and a missing publisher fails that upload and is
-      # finished by rerunning the failed job (RELEASES.md).
-      - uses: wakamex/release-actions/pypi-publish@stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          working-directory: dist-wrappers/search-claude-history
-      - uses: wakamex/release-actions/pypi-publish@stable
-        with:
-          working-directory: dist-wrappers/search-codex-history
+          path: dist
+          merge-multiple: true
+      - run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*
 
   github-release:
     needs: publish

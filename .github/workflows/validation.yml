@@ -1,0 +1,40 @@
+name: Validation
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # Builds with the oldest Rust that Cargo.toml promises.
+  minimum-rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 build --locked
+
+  packages:
+    uses: ./.github/workflows/packages.yml
+
+  validate:
+    if: always()
+    needs: [test, minimum-rust, packages]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: wakamex/release-actions/validate-gate@stable
+        with:
+          needs: ${{ toJSON(needs) }}

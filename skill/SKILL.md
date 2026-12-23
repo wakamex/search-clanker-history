@@ -74,8 +74,8 @@ sch [OPTIONS] PATTERN
 
 ### Pattern Syntax
 
-Patterns use Python regex (via `ripgrep`):
-- `.` matches any character
+Patterns are regular expressions, with lookarounds and backreferences:
+- `.` matches any character, line breaks included
 - `.*` matches zero or more characters
 - `\w` matches word characters
 - `|` for alternation (OR)
