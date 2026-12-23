@@ -67,14 +67,14 @@ fn it_is_made_shown_and_deleted() {
     assert_eq!(found(&home, "needle"), ["needle one"]);
     assert!(!home.path(INDEX).exists());
 
-    home.sch(&["--index", "on"]).has(&["index: on\nsessions: 1, in 0.0 MB, made in "]);
+    home.sch(&["--index", "on"]).has(&["index: on\nsessions: 1, in 0.3 MB, made in "]);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let folder = home.path(INDEX).parent().unwrap().metadata().unwrap();
         assert_eq!(folder.permissions().mode() & 0o777, 0o700); // it has everything that was said
     }
-    home.sch(&["--index", "status"]).has(&["index: on\nsessions: 1, in 0.0 MB\n"]);
+    home.sch(&["--index", "status"]).has(&["index: on\nsessions: 1, in 0.3 MB\n"]);
     home.sch(&["--default-agents"]).has(&["default agents: claude (config file)"]);
     assert_eq!(found(&home, "needle"), ["needle one"]);
 

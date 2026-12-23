@@ -7,7 +7,7 @@ Searching a large history had become slow: with 20 GB of history from 12 coding 
 `sch` was a Python program that ran [ripgrep](https://github.com/BurntSushi/ripgrep), a fast search program, over the agents' own files. It is now one compiled program that does all of the work itself:
 
 1. A search still reads the agents' own files, but is faster where it was slowest, with nothing to turn on.
-2. `sch --index on` makes an index, a second copy of the history that is quick to search. For those 20 GB it takes 1.9 GB. Every search first adds to it what is new, and then reads it instead of the history.
+2. `sch --index on` makes an index, a second copy of the history that is quick to search. For those 20 GB it takes 2 GB. Every search first adds to it what is new, and then reads it instead of the history.
 
 | Search | Before | Now | With the index |
 | --- | --- | --- | --- |
@@ -48,8 +48,10 @@ Sessions are searched on all cores at once. With `-n`, those that changed last c
 
 The index is `index.db`, a [SQLite](https://www.sqlite.org/) database in `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and in `%LOCALAPPDATA%\search-history` on Windows), a folder that only its owner can open. It records which sessions there are and how far each has been read, and has their entries twice, in pieces of about 1 MB:
 
-- Messages and reasoning, as plain text. These 0.55 GB are all that a search without `--tools` reads. Compressing them too would save 0.4 GB, but in a short test on a very busy machine it made `deadline` take 1.6 seconds instead of 0.8.
+- Messages and reasoning, as plain text. These 0.55 GB are all that a search without `--tools` reads. Compressing them too would save 0.4 GB, but `deadline` would take 0.18 seconds instead of 0.13 with the index in memory, and gain nothing when it has to come from disk.
 - Everything, with tool calls and their output, compressed to 1.3 GB. A search with `--tools` reads this. Images are left out.
+
+The pages of the database have 32 KB. With the 4 KB that SQLite uses by default, a search whose index is no longer in memory waits for the disk more often: `deadline` takes 0.29 seconds instead of 0.21, and `deadline -n 20` 0.14 instead of 0.07. Larger pages cost 3% more space, and an update writes about 0.5 MB instead of 0.2.
 
 A search first lists the history and compares the size and modification time of each session with what the index recorded, which takes less than 0.1 seconds for 9,916 sessions, and longer when the machine is short of memory and has to read the folders from disk again. Then it reads what is new. Nothing runs between searches.
 
@@ -102,6 +104,6 @@ A test fails when code that decides what the index stores is changed, as a remin
 
 ## Limits
 
-- The index needs free cores and memory to be this fast. At load averages of 82 to 100, `deadline` took 0.8 seconds with it, and `frobnicate --tools`, which has to unpack everything, 4 seconds. When other programs also leave no memory for it, it is read from disk each time, and the same two kinds of search took up to 2 and 8 seconds.
+- The index needs free cores to be this fast. At load averages of 66 to 108 on the test machine, before the larger pages, `deadline` took 0.8 to 4 seconds with it, and a rare word with `--tools`, for which everything is unpacked, 4 to 12. When only the memory is short, so that the index is read from disk again, that adds 0.1 to 0.2 seconds.
 - If older text in a session is edited in place and the session then grows before the next search, the edit is not noticed as long as the last 1,024 bytes read before are unchanged. `sch --index on` makes the index again.
 - A search for a pattern without a word in it, such as `\d+ms`, or with a lookaround or backreference parses every record when there is no index, which takes two to three times as long.

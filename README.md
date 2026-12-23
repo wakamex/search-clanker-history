@@ -154,7 +154,7 @@ sch --index        # show whether it is on, how large it is, and where
 sch --index off    # delete it
 ```
 
-It is off by default because it is a second copy of your conversations, with everything that tools printed, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 1.9 GB, and 20 to 90 seconds to make, depending on how busy the machine is. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
+It is off by default because it is a second copy of your conversations, with everything that tools printed, and because a history of a gigabyte or so is fast to search without it. For 20 GB of history from 12 agents it takes 2 GB, and 20 to 90 seconds to make, depending on how busy the machine is. The folder is `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and `%LOCALAPPDATA%\search-history` on Windows), and only you can open it.
 
 Searches with `--file` do not use the index, because it has no chat logs. See [index-design.md](https://github.com/wakamex/search-clanker-history/blob/main/index-design.md) for how it works, why it is optional, and the measurements.
 

@@ -58,6 +58,8 @@ fn open() -> Result<Connection> {
     folders.recursive(true).create(folder())?;
     let mut database = Connection::open(path())?;
     database.busy_timeout(PATIENCE)?;
+    // SQLite's usual 4 KB make long reads from disk slow. Only a new file takes this over.
+    database.pragma_update(None, "page_size", 32 << 10)?;
     // Text that is removed from the history is to leave the index too.
     database.pragma_update(None, "secure_delete", true)?;
 
