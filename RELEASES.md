@@ -15,7 +15,7 @@ To add a package for another agent, add its command to `src/bin/`, a folder to `
 
 ## Version
 
-The version is in `Cargo.toml`, and the packages in `packages/` take it from there. The root `pyproject.toml` has it too, for tools that look for a Python package's version, and a test fails if the two differ.
+The version is in `Cargo.toml`, and all three packages take it from there.
 
 ## Licenses of the libraries
 

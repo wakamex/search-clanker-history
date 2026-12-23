@@ -76,16 +76,6 @@ fn histories_are_where_the_spec_sheet_says() {
     }
 }
 
-/// The version is in pyproject.toml too, where tools for Python packages look for it.
-#[test]
-fn both_manifests_have_the_same_version() {
-    let manifest: Table = include_str!("../pyproject.toml").parse().unwrap();
-    // The other packages' manifests, which their source archives have here, leave it to Cargo.toml.
-    if let Some(version) = manifest["project"].get("version") {
-        assert_eq!(version.as_str(), Some(env!("CARGO_PKG_VERSION")));
-    }
-}
-
 /// RELEASES.md says how to write the licenses again.
 #[test]
 fn every_dependency_has_its_license() {

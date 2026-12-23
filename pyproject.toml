@@ -1,10 +1,10 @@
 [build-system]
-requires = ["maturin>=1.13,<2"]
+requires = ["maturin>=1.15,<2"]
 build-backend = "maturin"
 
 [project]
 name = "search-clanker-history"
-version = "0.3.3"
+dynamic = ["version"]
 description = "Search across Claude Code, Codex, OpenCode, Hermes, Antigravity, Gemini CLI, Zcode, Grok Build, Devin CLI, DeepSeek Harness, Cursor and Muse Code session history"
 readme = "README.md"
 keywords = ["claude-code", "codex", "opencode", "hermes", "antigravity", "gemini-cli", "zcode", "grok", "devin", "deepseek-harness", "cursor", "muse", "session-history", "search", "ai-agents", "cli"]
