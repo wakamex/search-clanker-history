@@ -17,6 +17,8 @@ Search across your coding-agent session history for keywords or patterns. It cov
 
 In the examples, `sch` stands for the command, `search-clanker-history` (see Packages and commands below for a one-line alias).
 
+On a large history, run `sch --index on` once: most searches of 20 GB then take about 0.1 seconds, and sessions stay searchable after they are deleted (see Index below).
+
 ```
 $ sch "git-log-list"
 ── 2026-02-17 05:35 | claude | -code-rb | session:720d82ef ──
