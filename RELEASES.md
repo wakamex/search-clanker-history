@@ -19,7 +19,7 @@ The version is in `Cargo.toml`, and the packages in `packages/` take it from the
 
 ## Licenses of the libraries
 
-The program contains the libraries that `Cargo.lock` lists, and `THIRD_PARTY_LICENSES.txt`, which is in every package, has their licenses. A test fails when it names a version that is no longer in `Cargo.lock`. [cargo-about](https://github.com/EmbarkStudios/cargo-about) writes it again:
+The program contains the libraries that `Cargo.lock` lists, and `THIRD_PARTY_LICENSES.txt`, which is in every package, has their licenses. [cargo-about](https://github.com/EmbarkStudios/cargo-about) writes that file. Run it before a release and when a dependency is added, for which a test checks:
 
 ```bash
 cargo about generate --locked -o THIRD_PARTY_LICENSES.txt about.hbs

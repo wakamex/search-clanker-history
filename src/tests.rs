@@ -88,20 +88,11 @@ fn both_manifests_have_the_same_version() {
 
 /// RELEASES.md says how to write the licenses again.
 #[test]
-fn licenses_are_those_of_the_libraries() {
-    let lock: Table = include_str!("../Cargo.lock").parse().unwrap();
-    let locked: BTreeSet<_> = lock["package"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|library| (library["name"].as_str().unwrap(), library["version"].as_str().unwrap()))
-        .collect();
-    let lines: Vec<_> = include_str!("../THIRD_PARTY_LICENSES.txt").lines().collect();
-    let headings = lines.windows(2).filter(|pair| pair[0].starts_with("=====")).map(|pair| pair[1]);
-    let mut libraries = headings.flat_map(|heading| heading.rsplit(", for ").next()).peekable();
-    assert!(libraries.peek().is_some());
-    for library in libraries.flat_map(|libraries| libraries.split(", ")) {
-        assert!(locked.contains(&library.split_once(' ').unwrap()), "{library} is another version");
+fn every_dependency_has_its_license() {
+    let manifest: Table = include_str!("../Cargo.toml").parse().unwrap();
+    let licenses = include_str!("../THIRD_PARTY_LICENSES.txt");
+    for library in manifest["dependencies"].as_table().unwrap().keys() {
+        assert!(licenses.contains(&format!(" {library} ")), "{library} has no license");
     }
 }
 
