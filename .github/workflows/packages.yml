@@ -43,8 +43,9 @@ jobs:
         shell: bash
         working-directory: ${{ matrix.package.folder }}
         run: |
-          unzip -p dist/*.whl '*/licenses/LICENSE' | grep "MIT License"
-          unzip -p dist/*.whl '*/licenses/THIRD_PARTY_LICENSES.txt' | grep "BSD 3-Clause"
+          uv --no-config run --no-project python -m zipfile -e dist/*.whl unpacked
+          grep "MIT License" unpacked/*/licenses/LICENSE
+          grep "BSD 3-Clause" unpacked/*/licenses/THIRD_PARTY_LICENSES.txt
       - name: Search with the installed command
         if: matrix.platform.runs
         shell: bash
