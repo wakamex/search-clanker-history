@@ -1,6 +1,6 @@
 # Decisions: searching more than Claude Code history
 
-Goal: make the tool (written `sch` here, an alias for `search-clanker-history`) search the session history of the other agent harnesses that AOP ([/code/aop](/code/aop)) supports, where the on-disk format is known. AOP lists Codex, Claude Code, Cursor Agent, Devin CLI, OpenCode, Antigravity, Grok Build, Hermes, DeepSeek Harness, and Zcode. AOP delegates session storage to each harness and never parses transcripts, so the formats below come from inspecting the histories on this host.
+Goal: make the tool (written `sch` here, an alias for `search-clanker-history`) search the session history of the other agent harnesses that [Agent Orchestration Process (AOP)](https://github.com/wakamex/agent-orchestration-process) supports, where the on-disk format is known. AOP lists Codex, Claude Code, Cursor Agent, Devin CLI, OpenCode, Antigravity, Grok Build, Hermes, DeepSeek Harness, and Zcode. AOP delegates session storage to each harness and never parses transcripts, so the formats below come from inspecting the histories on this host.
 
 ## Result
 
