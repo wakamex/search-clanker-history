@@ -48,7 +48,7 @@ Sessions are searched on all cores at once. With `-n`, those that changed last c
 
 The index is `index.db`, a [SQLite](https://www.sqlite.org/) database in `~/.cache/search-history` (under `$XDG_CACHE_HOME` when that is set, and in `%LOCALAPPDATA%\search-history` on Windows), a folder that only its owner can open. It records which sessions there are and how far each has been read, and has their entries twice, in pieces of about 1 MB:
 
-- Messages and reasoning, as plain text. These 0.55 GB are all that a search without `--tools` reads.
+- Messages and reasoning, as plain text. These 0.55 GB are all that a search without `--tools` reads. Compressing them too would save 0.4 GB, but in a short test on a very busy machine it made `deadline` take 1.6 seconds instead of 0.8.
 - Everything, with tool calls and their output, compressed to 1.3 GB. A search with `--tools` reads this. Images are left out.
 
 A search first lists the history and compares the size and modification time of each session with what the index recorded, which takes less than 0.1 seconds for 9,916 sessions, and longer when the machine is short of memory and has to read the folders from disk again. Then it reads what is new. Nothing runs between searches.
@@ -102,5 +102,6 @@ A test fails when code that decides what the index stores is changed, as a remin
 
 ## Limits
 
+- The index needs free cores and memory to be this fast. At load averages of 82 to 100, `deadline` took 0.8 seconds with it, and `frobnicate --tools`, which has to unpack everything, 4 seconds. When other programs also leave no memory for it, it is read from disk each time, and the same two kinds of search took up to 2 and 8 seconds.
 - If older text in a session is edited in place and the session then grows before the next search, the edit is not noticed as long as the last 1,024 bytes read before are unchanged. `sch --index on` makes the index again.
 - A search for a pattern without a word in it, such as `\d+ms`, or with a lookaround or backreference parses every record when there is no index, which takes two to three times as long.
